@@ -117,7 +117,7 @@
       document.getElementById("add-dist-form").onsubmit = async (e) => {
         e.preventDefault();
         msgEl.className = "alert hidden";
-        const { data, error } = await client.rpc("provision_invited_user", {
+        const { data, error } = await client.rpc("provision_user_account", {
           p_email: document.getElementById("d-email").value.trim(),
           p_mobile: document.getElementById("d-mobile").value.trim(),
           p_full_name: document.getElementById("d-name").value.trim(),

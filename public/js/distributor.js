@@ -191,7 +191,7 @@
       const msgEl = document.getElementById("sp-msg");
       document.getElementById("add-sp-form").onsubmit = async (e) => {
         e.preventDefault();
-        const { data, error } = await client.rpc("provision_invited_user", {
+        const { data, error } = await client.rpc("provision_user_account", {
           p_email: document.getElementById("sp-email").value.trim(),
           p_mobile: document.getElementById("sp-mobile").value.trim(),
           p_full_name: document.getElementById("sp-name").value.trim(),
