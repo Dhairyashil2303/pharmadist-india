@@ -36,24 +36,22 @@ export default function AdminDistributorsPage() {
     e.preventDefault();
     setMsg(null);
     const supabase = createClient();
-    const { data: { user } } = await supabase.auth.getUser();
-    if (!user) return;
-    const tokenHash = crypto.randomUUID();
-    const { error } = await supabase.from("user_invites").insert({
-      email,
-      mobile: mobile || null,
-      full_name: fullName,
-      role: "distributor",
-      invited_by: user.id,
-      token_hash: tokenHash,
+    const tempPassword = `Pharma@${Math.floor(1000 + Math.random() * 9000)}`;
+    const { data, error } = await supabase.rpc("provision_invited_user", {
+      p_email: email.trim(),
+      p_mobile: mobile.trim(),
+      p_full_name: fullName.trim(),
+      p_role: "distributor",
+      p_temp_password: tempPassword,
     });
     if (error) {
       setMsg(error.message);
     } else {
-      setMsg(`Invite created. Activation link: /activate?token=${tokenHash}`);
+      setMsg(`Distributor added! Login: ${data.email} | Temp Password: ${data.temp_password}`);
       setEmail("");
       setFullName("");
       setMobile("");
+      load();
     }
   }
 
@@ -86,7 +84,7 @@ export default function AdminDistributorsPage() {
           className="rounded-md border border-[#E6EBF0] px-3 py-2 text-xs"
         />
         <button type="submit" className="rounded-md bg-[#079B83] px-4 py-2 text-xs font-semibold text-white">
-          Invite Distributor (72h)
+          Add & Provision Distributor
         </button>
         {msg && <div className="col-span-full text-xs font-medium text-[#079B83]">{msg}</div>}
       </form>
