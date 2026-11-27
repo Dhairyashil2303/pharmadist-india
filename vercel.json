@@ -1,0 +1,20 @@
+{
+  "version": 2,
+  "framework": null,
+  "buildCommand": "",
+  "outputDirectory": "public",
+  "cleanUrls": true,
+  "rewrites": [
+    { "source": "/", "destination": "/index.html" },
+    { "source": "/login", "destination": "/login.html" },
+    { "source": "/register", "destination": "/register.html" },
+    { "source": "/forgot-password", "destination": "/forgot-password.html" },
+    { "source": "/activate", "destination": "/activate.html" },
+    { "source": "/admin", "destination": "/admin.html" },
+    { "source": "/admin/(.*)", "destination": "/admin.html" },
+    { "source": "/distributor", "destination": "/distributor.html" },
+    { "source": "/distributor/(.*)", "destination": "/distributor.html" },
+    { "source": "/salesperson", "destination": "/salesperson.html" },
+    { "source": "/salesperson/(.*)", "destination": "/salesperson.html" }
+  ]
+}

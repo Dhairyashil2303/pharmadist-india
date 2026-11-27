@@ -1,0 +1,58 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Activate Account | PharmaDist India</title>
+  <link rel="stylesheet" href="/styles.css" />
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+  <script src="/js/common.js"></script>
+</head>
+<body>
+  <div class="auth-wrap">
+    <div class="auth-card">
+      <h1 style="margin:0 0 6px;font-size:18px;">Activate Invited Account</h1>
+      <p id="tok-msg" style="margin:0 0 16px;font-size:12px;color:var(--text-secondary);"></p>
+      <div id="act-err" class="alert alert-error hidden"></div>
+      <div id="act-ok" class="alert alert-success hidden"></div>
+
+      <form id="act-form">
+        <div class="field" style="margin-bottom:14px;">
+          <label for="act-pw">Set Password (min 8 chars)</label>
+          <input id="act-pw" type="password" minlength="8" required placeholder="Set your password" />
+        </div>
+        <button type="submit" class="btn btn-primary" style="width:100%;">Activate Account</button>
+      </form>
+      <div style="margin-top:14px;text-align:center;">
+        <a href="/login" style="font-size:12px;color:var(--secondary-color);text-decoration:none;">Go to Sign In</a>
+      </div>
+    </div>
+  </div>
+  <script>
+    (async function () {
+      await PharmaApp.loadTheme();
+      const client = await PharmaApp.initSupabase();
+      const token = new URLSearchParams(window.location.search).get("token") || "";
+      document.getElementById("tok-msg").textContent = token ? `Invite Token: ${token.slice(0, 10)}...` : "Missing invite token.";
+      document.getElementById("act-form").onsubmit = async (e) => {
+        e.preventDefault();
+        const errEl = document.getElementById("act-err");
+        const okEl = document.getElementById("act-ok");
+        errEl.classList.add("hidden");
+        const { error } = await client.rpc("activate_invited_user", {
+          p_token: token,
+          p_password: document.getElementById("act-pw").value
+        });
+        if (error) {
+          errEl.textContent = error.message;
+          errEl.classList.remove("hidden");
+        } else {
+          okEl.textContent = "Account activated! Redirecting to login...";
+          okEl.classList.remove("hidden");
+          setTimeout(() => window.location.replace("/login"), 1200);
+        }
+      };
+    })();
+  </script>
+</body>
+</html>
