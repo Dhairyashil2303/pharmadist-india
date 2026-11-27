@@ -1,0 +1,50 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Distributor Portal | PharmaDist India</title>
+  <link rel="stylesheet" href="/styles.css" />
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+  <script src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/jspdf@2.5.2/dist/jspdf.umd.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/jspdf-autotable@3.8.4/dist/jspdf.plugin.autotable.min.js"></script>
+  <script src="/js/common.js"></script>
+</head>
+<body>
+  <div class="portal-layout">
+    <aside class="sidebar">
+      <div class="sidebar-head">
+        <div class="brand-badge" style="width:32px;height:32px;font-size:14px;">P</div>
+        <div style="min-width:0;">
+          <div id="brand-name" style="font-size:14px;font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">PharmaDist India</div>
+          <div id="portal-role-label" style="font-size:10px;text-transform:uppercase;color:var(--text-secondary);letter-spacing:0.06em;">distributor Portal</div>
+        </div>
+      </div>
+      <nav id="sidebar-nav" class="sidebar-nav"></nav>
+      <div class="sidebar-foot">
+        <button id="switch-mode-btn" type="button" class="btn btn-outline btn-sm hidden"></button>
+        <button id="logout-btn" type="button" class="btn btn-outline btn-sm" style="color:var(--danger-color);">Sign Out</button>
+      </div>
+    </aside>
+
+    <div class="main-col">
+      <header class="topbar">
+        <div id="topbar-tagline" style="font-size:13px;color:var(--text-secondary);font-weight:500;">Enterprise B2B Pharmaceutical Distribution & BI</div>
+        <div style="display:flex;align-items:center;gap:10px;">
+          <span id="user-pill" class="badge badge-neutral">Loading...</span>
+          <span id="kyc-badge" class="badge badge-warning">KYC: Pending</span>
+        </div>
+      </header>
+      <main class="content-area">
+        <div id="greeting-banner" class="greeting-banner hidden">
+          <div id="greeting-text" style="font-size:13px;"></div>
+          <button id="dismiss-greeting" type="button" class="btn btn-outline btn-sm">Dismiss</button>
+        </div>
+        <div id="main-content"></div>
+      </main>
+    </div>
+  </div>
+  <script src="/js/distributor.js"></script>
+</body>
+</html>
