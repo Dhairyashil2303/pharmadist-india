@@ -218,15 +218,16 @@ window.PharmaApp = (function () {
       client.rpc("get_login_spotlight"),
     ]);
 
-    if (!profile || !profile.is_active) {
+    let currentProfile = profile;
+    if (!currentProfile || !currentProfile.is_active) {
       await client.auth.signOut();
       window.location.replace("/login");
       return;
     }
 
-    const canFieldSales = profile.role === "distributor" && profile.can_act_as_salesperson && role === "salesperson";
-    if (profile.role !== role && !canFieldSales) {
-      window.location.replace(`/${profile.role}`);
+    const canFieldSales = currentProfile.role === "distributor" && currentProfile.can_act_as_salesperson && role === "salesperson";
+    if (currentProfile.role !== role && !canFieldSales) {
+      window.location.replace(`/${currentProfile.role}`);
       return;
     }
 
@@ -241,23 +242,31 @@ window.PharmaApp = (function () {
     let currentModule = params.get("m") || (navList[0]?.module_key || "");
 
     const kycModuleKey = role === "distributor" ? "documents" : "profile_docs";
-    const isKycBlocked = profile.kyc_status !== "Approved" && profile.role !== "admin";
+
+    function isKycBlocked() {
+      return currentProfile.kyc_status !== "Approved" && currentProfile.role !== "admin";
+    }
+
+    function syncProfileUi() {
+      document.getElementById("user-pill").textContent = currentProfile.full_name;
+      const kycBadge = document.getElementById("kyc-badge");
+      kycBadge.textContent = `KYC: ${currentProfile.kyc_status}`;
+      kycBadge.className = `badge ${currentProfile.kyc_status === "Approved" ? "badge-success" : currentProfile.kyc_status === "Rejected" ? "badge-danger" : "badge-warning"}`;
+    }
 
     document.getElementById("brand-name").textContent = theme.company_name;
     document.getElementById("portal-role-label").textContent = `${role} Portal`;
     document.getElementById("topbar-tagline").textContent = theme.tagline;
-    document.getElementById("user-pill").textContent = profile.full_name;
-    const kycBadge = document.getElementById("kyc-badge");
-    kycBadge.textContent = `KYC: ${profile.kyc_status}`;
-    kycBadge.className = `badge ${profile.kyc_status === "Approved" ? "badge-success" : profile.kyc_status === "Rejected" ? "badge-danger" : "badge-warning"}`;
+    syncProfileUi();
 
+    // Field sales switcher
     const switchBtn = document.getElementById("switch-mode-btn");
-    if (profile.role === "distributor" && profile.can_act_as_salesperson) {
+    if (currentProfile.role === "distributor" && currentProfile.can_act_as_salesperson) {
       switchBtn.classList.remove("hidden");
       switchBtn.textContent = role === "distributor" ? "Switch to Field Sales Mode" : "Switch to Distributor Mode";
       switchBtn.onclick = async () => {
         const nextMode = role === "distributor" ? "field_sales" : "default";
-        await client.from("profiles").update({ active_mode: nextMode }).eq("id", profile.id);
+        await client.from("profiles").update({ active_mode: nextMode }).eq("id", currentProfile.id);
         window.location.href = nextMode === "field_sales" ? "/salesperson" : "/distributor";
       };
     }
@@ -267,18 +276,19 @@ window.PharmaApp = (function () {
       window.location.replace("/login");
     };
 
+    // Greeting Banner (~9s fade-out)
     const banner = document.getElementById("greeting-banner");
     const today = new Date().toISOString().slice(0, 10);
     const { data: eventRow } = await client.from("event_calendar").select("title, greeting_message").eq("event_date", today).eq("is_active", true).limit(1).maybeSingle();
     const hr = new Date().getHours();
     const tod = hr < 12 ? "Good morning" : hr < 17 ? "Good afternoon" : "Good evening";
-    const isBday = profile.date_of_birth && profile.date_of_birth.slice(5, 10) === today.slice(5, 10);
+    const isBday = currentProfile.date_of_birth && currentProfile.date_of_birth.slice(5, 10) === today.slice(5, 10);
     let spotText = "";
     if (spotlight?.top_distributor) spotText += ` | Top Distributor: ${spotlight.top_distributor.full_name} (${fmtInr(spotlight.top_distributor.total_sales)})`;
     if (spotlight?.top_salesperson) spotText += ` | Top Salesperson: ${spotlight.top_salesperson.full_name} (${fmtInr(spotlight.top_salesperson.total_sales)})`;
 
     document.getElementById("greeting-text").innerHTML =
-      `<strong>${esc(tod)}, ${esc(profile.full_name)}!</strong>` +
+      `<strong>${esc(tod)}, ${esc(currentProfile.full_name)}!</strong>` +
       (isBday ? ` <span class="badge badge-warning">Happy Birthday!</span>` : "") +
       (eventRow ? ` <span style="color:var(--text-secondary);">• ${esc(eventRow.title)}: ${esc(eventRow.greeting_message)}</span>` : "") +
       (spotText ? `<span style="color:var(--primary-color);font-size:12px;">${esc(spotText)}</span>` : "");
@@ -311,20 +321,33 @@ window.PharmaApp = (function () {
 
     async function loadContent() {
       const main = document.getElementById("main-content");
-      if (isKycBlocked && currentModule !== kycModuleKey) {
+      const { data: freshProfile } = await client.from("profiles").select("*").eq("id", user.id).maybeSingle();
+      if (freshProfile) {
+        if (!freshProfile.is_active) {
+          await client.auth.signOut();
+          window.location.replace("/login");
+          return;
+        }
+        currentProfile = freshProfile;
+        syncProfileUi();
+      }
+
+      if (isKycBlocked() && currentModule !== kycModuleKey) {
         main.innerHTML = `
           <div class="card" style="border-color:rgba(217,151,37,0.45);">
             <h2 style="margin:0 0 8px;font-size:17px;">Mandatory KYC Verification Required</h2>
             <p style="margin:0 0 14px;color:var(--text-secondary);font-size:13px;">
               Operational access is blocked until your KYC submission is approved by your reviewer.
-              Current KYC status: <strong>${esc(profile.kyc_status)}</strong>.
-              ${profile.kyc_remarks ? `<br>Remarks: ${esc(profile.kyc_remarks)}` : ""}
+              Current KYC status: <strong>${esc(currentProfile.kyc_status)}</strong>.
+              ${currentProfile.kyc_remarks ? `<br>Remarks: ${esc(currentProfile.kyc_remarks)}` : ""}
             </p>
             <button type="button" id="go-kyc-btn" class="btn btn-primary">Complete / View KYC Submission</button>
           </div>
         `;
         document.getElementById("go-kyc-btn").onclick = () => {
           currentModule = kycModuleKey;
+          const nextUrl = `${window.location.pathname}?m=${encodeURIComponent(currentModule)}`;
+          window.history.replaceState({}, "", nextUrl);
           drawNav();
           loadContent();
         };
@@ -332,7 +355,7 @@ window.PharmaApp = (function () {
       }
 
       main.innerHTML = `<div class="card" style="color:var(--text-secondary);">Loading module...</div>`;
-      await renderModule(currentModule, { client, profile, theme, lookups: lookupMap, main, reload: loadContent, setModule: (m) => { currentModule = m; drawNav(); loadContent(); } });
+      await renderModule(currentModule, { client, profile: currentProfile, theme, lookups: lookupMap, main, reload: loadContent, setModule: (m) => { currentModule = m; drawNav(); loadContent(); } });
     }
 
     drawNav();

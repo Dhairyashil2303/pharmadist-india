@@ -66,6 +66,9 @@ module.exports = async function handler(req, res) {
       ...(encryptedBank ? { bank_account_encrypted: encryptedBank } : {}),
       ...(maskedBank ? { bank_account_masked: maskedBank } : {}),
       status: "Pending Verification",
+      reviewer_id: null,
+      reviewer_remarks: null,
+      reviewed_at: null,
       submitted_at: new Date().toISOString(),
       updated_at: new Date().toISOString()
     };
@@ -86,15 +89,25 @@ module.exports = async function handler(req, res) {
       return res.status(400).json({ error: errText });
     }
 
-    await fetch(`${supabaseUrl}/rest/v1/profiles?id=eq.${user.id}`, {
+    const profRes = await fetch(`${supabaseUrl}/rest/v1/profiles?id=eq.${user.id}`, {
       method: "PATCH",
       headers: {
         apikey: anonKey,
         Authorization: `Bearer ${token}`,
-        "Content-Type": "application/json"
+        "Content-Type": "application/json",
+        Prefer: "return=representation"
       },
-      body: JSON.stringify({ kyc_status: "Pending Verification", updated_at: new Date().toISOString() })
+      body: JSON.stringify({
+        kyc_status: "Pending Verification",
+        kyc_remarks: null,
+        updated_at: new Date().toISOString()
+      })
     });
+
+    if (!profRes.ok) {
+      const errText = await profRes.text();
+      return res.status(400).json({ error: errText || "Failed to update KYC profile status" });
+    }
 
     return res.status(200).json({ success: true, bank_account_masked: maskedBank || null });
   } catch (err) {

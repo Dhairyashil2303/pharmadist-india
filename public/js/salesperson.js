@@ -1,10 +1,11 @@
 (function () {
   const { esc, fmtInr, exportBarHtml, bindExports, renderTable, downloadTemplateDocPdf } = window.PharmaApp;
+  let spDocFlash = null;
 
   function statusBadge(s) {
     if (["Approved", "Delivered", "Verified", "approved"].includes(s)) return `<span class="badge badge-success">${esc(s)}</span>`;
     if (["Rejected", "Cancelled", "rejected"].includes(s)) return `<span class="badge badge-danger">${esc(s)}</span>`;
-    if (["Pending Verification", "Submitted", "Pending", "pending_verification"].includes(s)) return `<span class="badge badge-warning">${esc(s)}</span>`;
+    if (["Pending Verification", "Submitted", "Pending", "Draft", "pending_verification"].includes(s)) return `<span class="badge badge-warning">${esc(s)}</span>`;
     return `<span class="badge badge-info">${esc(s)}</span>`;
   }
 
@@ -290,16 +291,37 @@
       return;
     }
 
-    // 12. PROFILE & DOCUMENTS
+    // 12. PROFILE & DOCUMENTS (Salesperson KYC — No Drug Licence Required!)
     if (mod === "profile_docs") {
       const { data: kyc } = await client.from("kyc_submissions").select("*").eq("user_id", profile.id).maybeSingle();
+      const activeFlash = spDocFlash;
+      spDocFlash = null;
+      let statusNotice = "";
+      if (profile.kyc_status === "Approved") {
+        statusNotice = `<div class="alert alert-success" style="margin-bottom:14px;">KYC Verified & Approved! All Salesperson Portal modules are unlocked.</div>`;
+      } else if (profile.kyc_status === "Rejected") {
+        statusNotice = `<div class="alert alert-error" style="margin-bottom:14px;">KYC Rejected${profile.kyc_remarks ? `: ${esc(profile.kyc_remarks)}` : "."} Please review and resubmit your details below.</div>`;
+      } else if (kyc) {
+        statusNotice = `<div class="notice-box" style="margin-bottom:14px;border-color:rgba(217,151,37,0.45);">KYC submission received on ${new Date(kyc.submitted_at || kyc.updated_at).toLocaleString("en-IN")} and is awaiting Distributor approval.</div>`;
+      } else {
+        statusNotice = `<div class="notice-box" style="margin-bottom:14px;">Complete your KYC details below and submit them for your Distributor's verification.</div>`;
+      }
+
       main.innerHTML = `
         <div class="page-head">
           <div><h1 class="page-title">Profile & KYC Documents</h1><p class="page-sub">AES-256-GCM Encrypted Bank Storage (No Drug Licence Required for Salespersons)</p></div>
-          ${kyc ? `<button id="sp-kyc-pdf" class="btn btn-outline btn-sm">Download KYC Summary PDF</button>` : ""}
+          <div style="display:flex;gap:8px;align-items:center;">
+            ${statusBadge(profile.kyc_status)}
+            ${kyc ? `<button id="sp-kyc-pdf" class="btn btn-outline btn-sm">Download KYC Summary PDF</button>` : ""}
+          </div>
         </div>
-        <div id="sp-kyc-msg" class="alert hidden"></div>
+        ${statusNotice}
+        <div id="sp-kyc-msg" class="alert ${activeFlash ? "alert-success" : "hidden"}">${esc(activeFlash || "")}</div>
         <form id="sp-kyc-form" class="card">
+          <div style="display:flex;justify-content:space-between;flex-wrap:wrap;gap:8px;margin-bottom:12px;padding-bottom:10px;border-bottom:1px solid var(--border-color);font-size:12.5px;color:var(--text-secondary);">
+            <span><strong>Account:</strong> ${esc(profile.full_name)} (${esc(profile.email)})</span>
+            <span><strong>Mobile:</strong> ${esc(profile.mobile || "Not set")}</span>
+          </div>
           <div class="form-grid">
             <div class="field"><label>Qualification *</label><input id="sk-qual" required value="${esc(kyc?.qualification || "")}" placeholder="e.g. B.Pharm / B.Sc" /></div>
             <div class="field"><label>PAN Number *</label><input id="sk-pan" required value="${esc(kyc?.pan_number || "")}" /></div>
@@ -307,36 +329,55 @@
             <div class="field"><label>Emergency Mobile *</label><input id="sk-emg-m" required value="${esc(kyc?.emergency_contact_mobile || "")}" /></div>
             <div class="field"><label>Bank Name *</label><input id="sk-bank" required value="${esc(kyc?.bank_name || "")}" /></div>
             <div class="field"><label>IFSC Code *</label><input id="sk-ifsc" required value="${esc(kyc?.bank_ifsc || "")}" /></div>
-            <div class="field"><label>Bank Account # (Encrypted Server-Side) *</label><input id="sk-acct" type="password" required placeholder="${kyc?.bank_account_masked || "Enter account number"}" /></div>
+            <div class="field"><label>Bank Account # (Encrypted Server-Side)${kyc?.bank_account_masked ? "" : " *"}</label><input id="sk-acct" type="password" ${kyc?.bank_account_masked ? "" : "required"} placeholder="${kyc?.bank_account_masked ? `Saved: ${kyc.bank_account_masked} (leave blank to keep)` : "Enter account number"}" /></div>
           </div>
-          <button type="submit" class="btn btn-primary" style="margin-top:14px;">Submit Salesperson KYC</button>
+          <button id="sp-kyc-sub-btn" type="submit" class="btn btn-primary" style="margin-top:14px;">${kyc ? "Update & Resubmit KYC" : "Submit Salesperson KYC"}</button>
         </form>
       `;
       if (kyc && document.getElementById("sp-kyc-pdf")) {
         document.getElementById("sp-kyc-pdf").onclick = () => downloadTemplateDocPdf("kyc_summary", "salesperson_kyc_summary", "Salesperson KYC Summary", [
-          ["Name", profile.full_name], ["Qualification", kyc.qualification], ["PAN", kyc.pan_number], ["Emergency Contact", `${kyc.emergency_contact_name} (${kyc.emergency_contact_mobile})`], ["Bank (Masked)", kyc.bank_account_masked], ["Status", kyc.status],
+          ["Name", profile.full_name], ["Qualification", kyc.qualification], ["PAN", kyc.pan_number], ["Emergency Contact", `${kyc.emergency_contact_name} (${kyc.emergency_contact_mobile})`], ["Bank (Masked)", kyc.bank_account_masked], ["Status", profile.kyc_status],
         ]);
       }
       document.getElementById("sp-kyc-form").onsubmit = async (e) => {
         e.preventDefault();
-        const { data: { session } } = await client.auth.getSession();
-        const res = await fetch("/api/kyc", {
-          method: "POST",
-          headers: { "Content-Type": "application/json", Authorization: `Bearer ${session.access_token}` },
-          body: JSON.stringify({
-            qualification: document.getElementById("sk-qual").value.trim(),
-            pan_number: document.getElementById("sk-pan").value.trim(),
-            emergency_contact_name: document.getElementById("sk-emg-n").value.trim(),
-            emergency_contact_mobile: document.getElementById("sk-emg-m").value.trim(),
-            bank_name: document.getElementById("sk-bank").value.trim(),
-            bank_ifsc: document.getElementById("sk-ifsc").value.trim(),
-            bank_account_number: document.getElementById("sk-acct").value.trim(),
-          }),
-        });
-        const out = await res.json();
+        const subBtn = document.getElementById("sp-kyc-sub-btn");
         const msgEl = document.getElementById("sp-kyc-msg");
-        if (!res.ok) { msgEl.className = "alert alert-error"; msgEl.textContent = out.error; }
-        else { msgEl.className = "alert alert-success"; msgEl.textContent = `KYC submitted! Masked Bank: ${out.bank_account_masked}`; setTimeout(reload, 1000); }
+        msgEl.className = "alert hidden";
+        subBtn.disabled = true;
+        subBtn.textContent = "Submitting KYC...";
+        try {
+          const { data: { session } } = await client.auth.getSession();
+          const acctVal = document.getElementById("sk-acct").value.trim();
+          const res = await fetch("/api/kyc", {
+            method: "POST",
+            headers: { "Content-Type": "application/json", Authorization: `Bearer ${session.access_token}` },
+            body: JSON.stringify({
+              qualification: document.getElementById("sk-qual").value.trim(),
+              pan_number: document.getElementById("sk-pan").value.trim(),
+              emergency_contact_name: document.getElementById("sk-emg-n").value.trim(),
+              emergency_contact_mobile: document.getElementById("sk-emg-m").value.trim(),
+              bank_name: document.getElementById("sk-bank").value.trim(),
+              bank_ifsc: document.getElementById("sk-ifsc").value.trim(),
+              ...(acctVal ? { bank_account_number: acctVal } : {}),
+            }),
+          });
+          const out = await res.json();
+          if (!res.ok) {
+            subBtn.disabled = false;
+            subBtn.textContent = kyc ? "Update & Resubmit KYC" : "Submit Salesperson KYC";
+            msgEl.className = "alert alert-error";
+            msgEl.textContent = out.error || "KYC submission failed";
+            return;
+          }
+          spDocFlash = `KYC submitted for verification!${out.bank_account_masked ? ` Masked Bank: ${out.bank_account_masked}` : ""}`;
+          reload();
+        } catch (err) {
+          subBtn.disabled = false;
+          subBtn.textContent = kyc ? "Update & Resubmit KYC" : "Submit Salesperson KYC";
+          msgEl.className = "alert alert-error";
+          msgEl.textContent = err.message || "Network error submitting KYC";
+        }
       };
     }
   }
