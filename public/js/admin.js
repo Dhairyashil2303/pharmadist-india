@@ -1,10 +1,11 @@
 (function () {
   const { esc, fmtInr, exportBarHtml, bindExports, renderTable, downloadTemplateDocPdf } = window.PharmaApp;
+  let adminFlash = null;
 
   function statusBadge(s) {
     if (["Approved", "Delivered", "Verified", "Restockable", "Posted", "approved"].includes(s)) return `<span class="badge badge-success">${esc(s)}</span>`;
     if (["Rejected", "Cancelled", "Damaged", "rejected", "suspended"].includes(s)) return `<span class="badge badge-danger">${esc(s)}</span>`;
-    if (["Pending Verification", "Submitted", "Quarantined", "Pending", "pending_verification"].includes(s)) return `<span class="badge badge-warning">${esc(s)}</span>`;
+    if (["Pending Verification", "Submitted", "Quarantined", "Pending", "Draft", "pending_verification"].includes(s)) return `<span class="badge badge-warning">${esc(s)}</span>`;
     return `<span class="badge badge-info">${esc(s)}</span>`;
   }
 
@@ -55,7 +56,7 @@
       return;
     }
 
-    // 2. DISTRIBUTORS & KYC (Status-aware actions: No Approve/Reject when Approved)
+    // 2. DISTRIBUTORS & KYC (FIXED: Status-aware actions! No Approve/Reject shown when already Approved!)
     if (mod === "distributors_kyc") {
       const [{ data: dists }, { data: kycs }] = await Promise.all([
         client.from("profiles").select("*").eq("role", "distributor").order("created_at", { ascending: false }),
@@ -143,9 +144,14 @@
             remarks = window.prompt("Enter rejection remarks:");
             if (remarks === null) return;
           }
-          await client.from("profiles").update({ kyc_status: status, kyc_remarks: remarks }).eq("id", uid);
-          await client.from("kyc_submissions").update({ status, reviewer_id: profile.id, reviewer_remarks: remarks, reviewed_at: new Date().toISOString() }).eq("user_id", uid);
-          await client.from("audit_logs").insert({ actor_id: profile.id, actor_role: "admin", action: `KYC_${status.toUpperCase()}`, entity_type: "profiles", entity_id: uid, details: { remarks } });
+          btn.disabled = true;
+          const { error } = await client.rpc("review_user_kyc", { p_user_id: uid, p_status: status, p_remarks: remarks });
+          if (error) {
+            btn.disabled = false;
+            msgEl.className = "alert alert-error";
+            msgEl.textContent = error.message;
+            return;
+          }
           reload();
         };
       });
@@ -153,7 +159,8 @@
       main.querySelectorAll("[data-toggle-fs]").forEach((btn) => {
         btn.onclick = async () => {
           const [uid, val] = btn.getAttribute("data-toggle-fs").split(":");
-          await client.from("profiles").update({ can_act_as_salesperson: val === "true" }).eq("id", uid);
+          const { error } = await client.from("profiles").update({ can_act_as_salesperson: val === "true" }).eq("id", uid);
+          if (error) { msgEl.className = "alert alert-error"; msgEl.textContent = error.message; return; }
           reload();
         };
       });
@@ -161,7 +168,8 @@
       main.querySelectorAll("[data-toggle-active]").forEach((btn) => {
         btn.onclick = async () => {
           const [uid, val] = btn.getAttribute("data-toggle-active").split(":");
-          await client.from("profiles").update({ is_active: val === "true" }).eq("id", uid);
+          const { error } = await client.rpc("toggle_team_member_active", { p_user_id: uid, p_is_active: val === "true" });
+          if (error) { msgEl.className = "alert alert-error"; msgEl.textContent = error.message; return; }
           reload();
         };
       });
@@ -190,18 +198,24 @@
       return;
     }
 
-    // 3. SALES NETWORK HIERARCHY
+    // 3. SALES NETWORK HIERARCHY (Admin can also provision Salespersons & review any Partner KYC!)
     if (mod === "sales_hierarchy") {
-      const [{ data: users }, { data: assigns }] = await Promise.all([
+      const [{ data: users }, { data: assigns }, { data: kycs }] = await Promise.all([
         client.from("profiles").select("*").order("role").order("full_name"),
         client.from("territory_assignments").select("user_id, territories(name, code)").eq("is_active", true),
+        client.from("kyc_submissions").select("*"),
       ]);
       const byId = Object.fromEntries((users || []).map((u) => [u.id, u]));
+      const kycByUser = Object.fromEntries((kycs || []).map((k) => [k.user_id, k]));
+      const distOpts = (users || []).filter((u) => u.role === "distributor" && u.is_active);
       const terrByUser = {};
       (assigns || []).forEach((a) => {
         if (!terrByUser[a.user_id]) terrByUser[a.user_id] = [];
         if (a.territories) terrByUser[a.user_id].push(`${a.territories.code} (${a.territories.name})`);
       });
+
+      const activeFlash = adminFlash;
+      adminFlash = null;
 
       const headers = ["Name", "Role", "Reports To (Distributor)", "Active Mode", "Territories", "KYC Status"];
       const rows = (users || []).map((u) => [
@@ -215,20 +229,99 @@
 
       main.innerHTML = `
         <div class="page-head">
-          <div><h1 class="page-title">Sales Network Hierarchy</h1><p class="page-sub">Admin &rarr; Distributor &rarr; Salesperson Reporting & Territory Mapping</p></div>
+          <div><h1 class="page-title">Sales Network Hierarchy</h1><p class="page-sub">Admin &rarr; Distributor &rarr; Salesperson Provisioning, KYC & Territory Mapping</p></div>
           ${exportBarHtml("hier")}
         </div>
-        ${renderTable(headers, (users || []).map((u, idx) => `<tr><td><strong>${esc(rows[idx][0])}</strong><div style="font-size:11px;color:var(--text-secondary);">${esc(u.email)}</div></td><td><span class="badge badge-info">${esc(rows[idx][1])}</span></td><td>${esc(rows[idx][2])}</td><td>${esc(rows[idx][3])}</td><td>${esc(rows[idx][4])}</td><td>${statusBadge(u.kyc_status)}</td></tr>`))}
+        <div id="hier-msg" class="${activeFlash ? `alert ${activeFlash.type === "error" ? "alert-error" : "alert-success"}` : "alert hidden"}">${esc(activeFlash?.text || "")}</div>
+        <form id="admin-add-sp-form" class="card">
+          <div style="font-weight:700;margin-bottom:10px;">Add & Provision Salesperson (Assign to Distributor)</div>
+          <div class="form-grid">
+            <div class="field"><label>Parent Distributor *</label><select id="asp-dist" required>${distOpts.map((d) => `<option value="${d.id}">${esc(d.full_name)} (${esc(d.email)})</option>`).join("")}</select></div>
+            <div class="field"><label>Full Name *</label><input id="asp-name" required placeholder="Salesperson Name" /></div>
+            <div class="field"><label>Email *</label><input id="asp-email" type="email" required placeholder="salesperson@example.com" /></div>
+            <div class="field"><label>10-Digit Mobile</label><input id="asp-mobile" pattern="[6-9][0-9]{9}" placeholder="Optional 10-digit mobile" /></div>
+            <div class="field"><label>Password (default universal)</label><input id="asp-pass" value="PharmaDist@2026!" minlength="8" required /></div>
+          </div>
+          <button id="asp-btn" type="submit" class="btn btn-primary" style="margin-top:12px;">Add & Provision Salesperson</button>
+        </form>
+        ${renderTable([...headers, "Actions"], (users || []).map((u, idx) => {
+          const kyc = kycByUser[u.id];
+          let act = "";
+          if (u.role !== "admin") {
+            if (u.kyc_status !== "Approved") {
+              act += `<button class="btn btn-success btn-sm" data-h-kyc="Approved:${u.id}">${u.kyc_status === "Rejected" ? "Re-Approve KYC" : "Approve KYC"}</button> `;
+              if (u.kyc_status !== "Rejected") act += `<button class="btn btn-danger btn-sm" data-h-kyc="Rejected:${u.id}">Reject</button> `;
+            }
+            if (kyc) act += `<button class="btn btn-outline btn-sm" data-h-pdf="${u.id}">KYC PDF</button>`;
+          } else {
+            act = "-";
+          }
+          return `<tr><td><strong>${esc(rows[idx][0])}</strong><div style="font-size:11px;color:var(--text-secondary);">${esc(u.email)}</div></td><td><span class="badge badge-info">${esc(rows[idx][1])}</span></td><td>${esc(rows[idx][2])}</td><td>${esc(rows[idx][3])}</td><td>${esc(rows[idx][4])}</td><td>${statusBadge(u.kyc_status)}</td><td style="white-space:nowrap;">${act}</td></tr>`;
+        }))}
       `;
       bindExports(main, "hier", "sales_network_hierarchy", "Sales Network Hierarchy", headers, rows);
+
+      const hMsg = document.getElementById("hier-msg");
+      document.getElementById("admin-add-sp-form").onsubmit = async (e) => {
+        e.preventDefault();
+        hMsg.className = "alert hidden";
+        const btn = document.getElementById("asp-btn");
+        btn.disabled = true;
+        btn.textContent = "Provisioning...";
+        const { data, error } = await client.rpc("provision_user_account", {
+          p_email: document.getElementById("asp-email").value.trim(),
+          p_mobile: document.getElementById("asp-mobile").value.trim(),
+          p_full_name: document.getElementById("asp-name").value.trim(),
+          p_role: "salesperson",
+          p_temp_password: document.getElementById("asp-pass").value,
+          p_parent_distributor_id: document.getElementById("asp-dist").value,
+        });
+        btn.disabled = false;
+        btn.textContent = "Add & Provision Salesperson";
+        if (error) {
+          hMsg.className = "alert alert-error";
+          hMsg.textContent = error.message;
+        } else {
+          adminFlash = { type: "success", text: `Salesperson provisioned! Login Email: ${data.email} | Password: ${data.temp_password}` };
+          reload();
+        }
+      };
+      main.querySelectorAll("[data-h-kyc]").forEach((b) => {
+        b.onclick = async () => {
+          const [st, uid] = b.getAttribute("data-h-kyc").split(":");
+          let remarks = null;
+          if (st === "Rejected") {
+            remarks = window.prompt("Enter KYC rejection remarks:");
+            if (remarks === null) return;
+          }
+          b.disabled = true;
+          const { error } = await client.rpc("review_user_kyc", { p_user_id: uid, p_status: st, p_remarks: remarks });
+          if (error) { b.disabled = false; hMsg.className = "alert alert-error"; hMsg.textContent = error.message; return; }
+          adminFlash = { type: "success", text: `KYC updated to ${st}.` };
+          reload();
+        };
+      });
+      main.querySelectorAll("[data-h-pdf]").forEach((b) => {
+        b.onclick = () => {
+          const uid = b.getAttribute("data-h-pdf");
+          const u = byId[uid];
+          const k = kycByUser[uid];
+          if (!u || !k) return;
+          downloadTemplateDocPdf("kyc_summary", `kyc_${u.full_name}`, `${u.role.toUpperCase()} KYC Summary`, [
+            ["Name", u.full_name], ["Role", u.role], ["Email", u.email], ["PAN", k.pan_number], ["Qualification / GSTIN", k.qualification || k.gstin || "-"], ["Bank (Masked)", k.bank_account_masked], ["Status", u.kyc_status],
+          ]);
+        };
+      });
       return;
     }
 
-    // 4. PAN-INDIA TERRITORIES
+    // 4. PAN-INDIA TERRITORIES (36 States/UTs + Districts/Cities/PINs + Territories + Assignment History)
     if (mod === "territories") {
-      const [{ data: states }, { data: districts }, { data: territories }, { data: users }, { data: assigns }] = await Promise.all([
+      const [{ data: states }, { data: districts }, { data: cities }, { data: pins }, { data: territories }, { data: users }, { data: assigns }] = await Promise.all([
         client.from("indian_states_uts").select("*").order("name"),
         client.from("districts").select("*, indian_states_uts(name)").order("name"),
+        client.from("cities").select("*, districts(name)").order("name"),
+        client.from("pin_codes").select("*, indian_states_uts(name)").order("pin_code"),
         client.from("territories").select("*, indian_states_uts(name)").order("name"),
         client.from("profiles").select("id, full_name, role").neq("role", "admin").order("full_name"),
         client.from("territory_assignments").select("*, territories(name, code), profiles!territory_assignments_user_id_fkey(full_name, role)").order("created_at", { ascending: false }),
@@ -334,7 +427,7 @@
       return;
     }
 
-    // 5. MEDICINE MASTER CATALOGUE
+    // 5. MEDICINE MASTER CATALOGUE (Complete Add Medicine + DPCO/MRP validation)
     if (mod === "medicine_master") {
       const { data: meds } = await client.from("medicines").select("*").order("created_at", { ascending: false });
       const dosageOpts = (lookups.dosage_form || []).map((l) => `<option value="${esc(l.label)}">${esc(l.label)}</option>`).join("") || `<option>Tablet</option><option>Capsule</option><option>Syrup</option><option>Injection</option>`;
@@ -417,7 +510,7 @@
       return;
     }
 
-    // 6. CENTRAL STOCK DEPOT
+    // 6. CENTRAL STOCK DEPOT (Warehouses + FEFO Batches)
     if (mod === "central_stock") {
       const [{ data: warehouses }, { data: meds }, { data: batches }, { data: states }] = await Promise.all([
         client.from("warehouses").select("*").order("name"),
@@ -622,7 +715,8 @@
       ]);
       main.innerHTML = `
         <div class="page-head"><div><h1 class="page-title">Compliance & Document Centre</h1><p class="page-sub">All KYC Submissions & Official Document Templates</p></div></div>
-        ${renderTable(["Partner", "Role", "PAN", "GSTIN", "Licence 20B/21B", "Bank (Masked)", "Status", "Actions"], (kycs || []).map((k) => `<tr><td><strong>${esc(k.profiles?.full_name)}</strong><div style="font-size:11px;color:var(--text-secondary);">${esc(k.business_name || "-")}</div></td><td>${esc(k.profiles?.role)}</td><td>${esc(k.pan_number)}</td><td>${esc(k.gstin || "-")}</td><td>${esc(k.drug_licence_20b || "-")} / ${esc(k.drug_licence_21b || "-")}</td><td>${esc(k.bank_account_masked || "-")}</td><td>${statusBadge(k.status)}</td><td>${k.status === "Pending Verification" ? `<button class="btn btn-success btn-sm" data-kyc-ok="${k.user_id}">Approve</button> <button class="btn btn-danger btn-sm" data-kyc-no="${k.user_id}">Reject</button>` : `<span class="badge badge-neutral">Reviewed</span>`}</td></tr>`))}
+        <div id="comp-msg" class="alert hidden"></div>
+        ${renderTable(["Partner", "Role", "PAN", "GSTIN / Qual", "Licence 20B/21B", "Bank (Masked)", "Status", "Actions"], (kycs || []).map((k) => `<tr><td><strong>${esc(k.profiles?.full_name)}</strong><div style="font-size:11px;color:var(--text-secondary);">${esc(k.business_name || k.profiles?.email || "-")}</div></td><td>${esc(k.profiles?.role)}</td><td>${esc(k.pan_number)}</td><td>${esc(k.gstin || k.qualification || "-")}</td><td>${esc(k.drug_licence_20b || "-")} / ${esc(k.drug_licence_21b || "-")}</td><td>${esc(k.bank_account_masked || "-")}</td><td>${statusBadge(k.status)}</td><td style="white-space:nowrap;">${k.status !== "Approved" ? `<button class="btn btn-success btn-sm" data-kyc-ok="${k.user_id}">${k.status === "Rejected" ? "Re-Approve" : "Approve"}</button> ${k.status !== "Rejected" ? `<button class="btn btn-danger btn-sm" data-kyc-no="${k.user_id}">Reject</button>` : ""}` : `<span class="badge badge-success">Approved</span>`}</td></tr>`))}
         <h3 style="margin:14px 0 8px;">Document Templates</h3>
         ${(tpls || []).map((t) => `
           <form class="card tpl-form" data-tpl="${t.id}">
@@ -637,20 +731,24 @@
           </form>
         `).join("")}
       `;
+      const compMsg = document.getElementById("comp-msg");
       main.querySelectorAll("[data-kyc-ok]").forEach((b) => {
         b.onclick = async () => {
           const uid = b.getAttribute("data-kyc-ok");
-          await client.from("profiles").update({ kyc_status: "Approved" }).eq("id", uid);
-          await client.from("kyc_submissions").update({ status: "Approved", reviewer_id: profile.id, reviewed_at: new Date().toISOString() }).eq("user_id", uid);
+          b.disabled = true;
+          const { error } = await client.rpc("review_user_kyc", { p_user_id: uid, p_status: "Approved", p_remarks: null });
+          if (error) { b.disabled = false; compMsg.className = "alert alert-error"; compMsg.textContent = error.message; return; }
           reload();
         };
       });
       main.querySelectorAll("[data-kyc-no]").forEach((b) => {
         b.onclick = async () => {
           const uid = b.getAttribute("data-kyc-no");
-          const rem = window.prompt("Rejection remarks:") || "Incomplete documents";
-          await client.from("profiles").update({ kyc_status: "Rejected", kyc_remarks: rem }).eq("id", uid);
-          await client.from("kyc_submissions").update({ status: "Rejected", reviewer_id: profile.id, reviewer_remarks: rem, reviewed_at: new Date().toISOString() }).eq("user_id", uid);
+          const rem = window.prompt("Rejection remarks:");
+          if (rem === null) return;
+          b.disabled = true;
+          const { error } = await client.rpc("review_user_kyc", { p_user_id: uid, p_status: "Rejected", p_remarks: rem || "Incomplete documents" });
+          if (error) { b.disabled = false; compMsg.className = "alert alert-error"; compMsg.textContent = error.message; return; }
           reload();
         };
       });
@@ -701,7 +799,7 @@
       return;
     }
 
-    // 13. NOTIFICATIONS & ANNOUNCEMENTS
+    // 13. NOTIFICATIONS & ANNOUNCEMENTS (+ Event Calendar)
     if (mod === "notifications") {
       const [{ data: anns }, { data: evs }] = await Promise.all([
         client.from("announcements").select("*").order("created_at", { ascending: false }),

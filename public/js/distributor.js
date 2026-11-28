@@ -1,10 +1,11 @@
 (function () {
   const { esc, fmtInr, exportBarHtml, bindExports, renderTable, downloadTemplateDocPdf } = window.PharmaApp;
+  let teamFlash = null;
 
   function statusBadge(s) {
     if (["Approved", "Delivered", "Verified", "Restockable", "Posted", "approved"].includes(s)) return `<span class="badge badge-success">${esc(s)}</span>`;
     if (["Rejected", "Cancelled", "Damaged", "rejected", "suspended"].includes(s)) return `<span class="badge badge-danger">${esc(s)}</span>`;
-    if (["Pending Verification", "Submitted", "Quarantined", "Pending", "pending_verification"].includes(s)) return `<span class="badge badge-warning">${esc(s)}</span>`;
+    if (["Pending Verification", "Submitted", "Quarantined", "Pending", "Draft", "pending_verification"].includes(s)) return `<span class="badge badge-warning">${esc(s)}</span>`;
     return `<span class="badge badge-info">${esc(s)}</span>`;
   }
 
@@ -49,7 +50,7 @@
       return;
     }
 
-    // 3. ORDER APPROVAL
+    // 3. ORDER APPROVAL (ATOMIC FEFO + REJECT)
     if (mod === "order_approval") {
       const { data: orders } = await client.from("sales_orders").select("*, b2b_customers(business_name, credit_limit, outstanding_balance, drug_licence_expiry)").eq("distributor_id", profile.id).in("status", ["Submitted", "Draft"]).order("created_at", { ascending: false });
       main.innerHTML = `
@@ -75,7 +76,7 @@
       return;
     }
 
-    // 4. PLACE ORDER
+    // 4. PLACE ORDER (Interactive Multi-Item Builder)
     if (mod === "place_order") {
       const [{ data: custs }, { data: meds }, { data: markups }] = await Promise.all([
         client.from("b2b_customers").select("*").eq("distributor_id", profile.id).eq("status", "approved").order("business_name"),
@@ -157,31 +158,66 @@
       return;
     }
 
-    // 5. SALES TEAM
+    // 5. SALES TEAM (Add & Provision Salesperson + View/Approve/Reject Salesperson KYC + Targets + Leaves/Expenses)
     if (mod === "sales_team") {
-      const [{ data: team }, { data: leaves }, { data: exps }] = await Promise.all([
+      const [
+        { data: team, error: teamErr },
+        { data: kycs, error: kycErr },
+        { data: leaves },
+        { data: exps },
+      ] = await Promise.all([
         client.from("profiles").select("*").eq("parent_distributor_id", profile.id).order("created_at", { ascending: false }),
+        client.from("kyc_submissions").select("*"),
         client.from("leave_requests").select("*, profiles!leave_requests_user_id_fkey(full_name)").eq("distributor_id", profile.id).order("created_at", { ascending: false }),
         client.from("expense_claims").select("*, profiles!expense_claims_user_id_fkey(full_name)").eq("distributor_id", profile.id).order("created_at", { ascending: false }),
       ]);
+      const kycByUser = Object.fromEntries((kycs || []).map((k) => [k.user_id, k]));
+      const activeFlash = teamFlash;
+      teamFlash = null;
+      const loadErr = teamErr?.message || kycErr?.message || "";
+      const initAlertClass = loadErr ? "alert alert-error" : activeFlash ? `alert ${activeFlash.type === "error" ? "alert-error" : "alert-success"}` : "alert hidden";
+      const initAlertText = loadErr || activeFlash?.text || "";
+
       main.innerHTML = `
-        <div class="page-head"><div><h1 class="page-title">Sales Team Management</h1><p class="page-sub">Add Salespersons, Approve KYC, Set Targets & Review Leave/Expense Claims</p></div></div>
-        <div id="sp-msg" class="alert hidden"></div>
+        <div class="page-head"><div><h1 class="page-title">Sales Team Management</h1><p class="page-sub">Add Salespersons, Verify Submitted KYC, Set Targets & Review Leave/Expense Claims</p></div></div>
+        <div id="sp-msg" class="${initAlertClass}">${esc(initAlertText)}</div>
         <form id="add-sp-form" class="card">
           <div style="font-weight:700;margin-bottom:10px;">Add & Provision Salesperson</div>
           <div class="form-grid">
-            <div class="field"><label>Full Name *</label><input id="sp-name" required /></div>
-            <div class="field"><label>Email *</label><input id="sp-email" type="email" required /></div>
-            <div class="field"><label>10-Digit Mobile</label><input id="sp-mobile" pattern="[6-9][0-9]{9}" /></div>
+            <div class="field"><label>Full Name *</label><input id="sp-name" required placeholder="e.g. Siddhesh Jadhav" /></div>
+            <div class="field"><label>Email *</label><input id="sp-email" type="email" required placeholder="salesperson@example.com" /></div>
+            <div class="field"><label>10-Digit Mobile</label><input id="sp-mobile" pattern="[6-9][0-9]{9}" placeholder="Optional 10-digit mobile" /></div>
             <div class="field"><label>Password (default universal)</label><input id="sp-pass" value="PharmaDist@2026!" minlength="8" required /></div>
           </div>
-          <button type="submit" class="btn btn-primary" style="margin-top:12px;">Add & Provision Salesperson</button>
+          <button id="add-sp-btn" type="submit" class="btn btn-primary" style="margin-top:12px;">Add & Provision Salesperson</button>
         </form>
-        ${renderTable(["Name", "Email", "Mobile", "KYC Status", "Actions"], (team || []).map((s) => {
+        ${renderTable(["Name", "Email & Mobile", "Submitted KYC Details", "KYC Status", "Account Status", "Actions"], (team || []).map((s) => {
+          const kyc = kycByUser[s.id];
+          const kycDetails = kyc
+            ? `<div><strong>PAN:</strong> ${esc(kyc.pan_number)} • <strong>Qual:</strong> ${esc(kyc.qualification || "-")}</div>
+               <div style="font-size:11px;color:var(--text-secondary);">Bank: ${esc(kyc.bank_name || "-")} (${esc(kyc.bank_account_masked || "-")}) • Emg: ${esc(kyc.emergency_contact_mobile || "-")}</div>`
+            : `<span style="font-size:12px;color:var(--text-secondary);">KYC form not submitted yet</span>`;
           let act = "";
-          if (s.kyc_status !== "Approved") act += `<button class="btn btn-success btn-sm" data-sp-kyc="Approved:${s.id}">Approve KYC</button> <button class="btn btn-danger btn-sm" data-sp-kyc="Rejected:${s.id}">Reject</button> `;
-          else act += `<button class="btn btn-outline btn-sm" data-set-tgt="${s.id}">Set Target</button>`;
-          return `<tr><td><strong>${esc(s.full_name)}</strong></td><td>${esc(s.email)}</td><td>${esc(s.mobile || "-")}</td><td>${statusBadge(s.kyc_status)}</td><td>${act}</td></tr>`;
+          if (s.kyc_status !== "Approved") {
+            act += `<button class="btn btn-success btn-sm" data-sp-kyc="Approved:${s.id}">${s.kyc_status === "Rejected" ? "Re-Approve KYC" : "Approve KYC"}</button> `;
+            if (s.kyc_status !== "Rejected") {
+              act += `<button class="btn btn-danger btn-sm" data-sp-kyc="Rejected:${s.id}">Reject</button> `;
+            }
+          } else {
+            act += `<button class="btn btn-outline btn-sm" data-set-tgt="${s.id}">Set Target</button> `;
+            act += `<button class="btn btn-outline btn-sm" data-sp-active="${s.id}:${!s.is_active}">${s.is_active ? "Suspend" : "Activate"}</button> `;
+          }
+          if (kyc) {
+            act += `<button class="btn btn-outline btn-sm" data-sp-kyc-pdf="${s.id}">KYC PDF</button>`;
+          }
+          return `<tr>
+            <td><strong>${esc(s.full_name)}</strong></td>
+            <td><div>${esc(s.email)}</div><div style="font-size:11px;color:var(--text-secondary);">${esc(s.mobile || "No mobile")}</div></td>
+            <td>${kycDetails}</td>
+            <td>${statusBadge(s.kyc_status)}${s.kyc_remarks ? `<div style="font-size:11px;color:var(--danger-color);margin-top:3px;">${esc(s.kyc_remarks)}</div>` : ""}</td>
+            <td>${s.is_active ? `<span class="badge badge-success">Active</span>` : `<span class="badge badge-danger">Suspended</span>`}</td>
+            <td style="white-space:nowrap;">${act}</td>
+          </tr>`;
         }))}
         <h3 style="margin:14px 0 8px;">Leave Requests</h3>
         ${renderTable(["Salesperson", "From", "To", "Reason", "Status", "Action"], (leaves || []).map((l) => `<tr><td>${esc(l.profiles?.full_name)}</td><td>${esc(l.from_date)}</td><td>${esc(l.to_date)}</td><td>${esc(l.reason)}</td><td>${statusBadge(l.status)}</td><td>${l.status === "Pending" ? `<button class="btn btn-success btn-sm" data-lv="Approved:${l.id}">Approve</button> <button class="btn btn-danger btn-sm" data-lv="Rejected:${l.id}">Reject</button>` : "-"}</td></tr>`))}
@@ -189,8 +225,12 @@
         ${renderTable(["Salesperson", "Date", "Category", "Amount", "Status", "Action"], (exps || []).map((x) => `<tr><td>${esc(x.profiles?.full_name)}</td><td>${esc(x.expense_date)}</td><td>${esc(x.category)}</td><td>${fmtInr(x.amount)}</td><td>${statusBadge(x.status)}</td><td>${x.status === "Pending" ? `<button class="btn btn-success btn-sm" data-ex="Approved:${x.id}">Approve</button> <button class="btn btn-danger btn-sm" data-ex="Rejected:${x.id}">Reject</button>` : "-"}</td></tr>`))}
       `;
       const msgEl = document.getElementById("sp-msg");
+      const addBtn = document.getElementById("add-sp-btn");
       document.getElementById("add-sp-form").onsubmit = async (e) => {
         e.preventDefault();
+        msgEl.className = "alert hidden";
+        addBtn.disabled = true;
+        addBtn.textContent = "Provisioning...";
         const { data, error } = await client.rpc("provision_user_account", {
           p_email: document.getElementById("sp-email").value.trim(),
           p_mobile: document.getElementById("sp-mobile").value.trim(),
@@ -199,15 +239,74 @@
           p_temp_password: document.getElementById("sp-pass").value,
           p_parent_distributor_id: profile.id,
         });
-        if (error) { msgEl.className = "alert alert-error"; msgEl.textContent = error.message; }
-        else { msgEl.className = "alert alert-success"; msgEl.textContent = `Salesperson provisioned! Email: ${data.email} | Password: ${data.temp_password}`; setTimeout(reload, 900); }
+        addBtn.disabled = false;
+        addBtn.textContent = "Add & Provision Salesperson";
+        if (error) {
+          msgEl.className = "alert alert-error";
+          msgEl.textContent = error.message;
+        } else {
+          teamFlash = { type: "success", text: `Salesperson provisioned! Login Email: ${data.email} | Password: ${data.temp_password}` };
+          reload();
+        }
       };
       main.querySelectorAll("[data-sp-kyc]").forEach((b) => {
         b.onclick = async () => {
           const [st, uid] = b.getAttribute("data-sp-kyc").split(":");
-          await client.from("profiles").update({ kyc_status: st }).eq("id", uid);
-          await client.from("kyc_submissions").update({ status: st, reviewer_id: profile.id, reviewed_at: new Date().toISOString() }).eq("user_id", uid);
+          const sp = (team || []).find((x) => x.id === uid);
+          let remarks = null;
+          if (st === "Rejected") {
+            remarks = window.prompt(`Enter KYC rejection remarks for ${sp?.full_name || "salesperson"}:`);
+            if (remarks === null) return;
+          }
+          msgEl.className = "alert hidden";
+          b.disabled = true;
+          const { error } = await client.rpc("review_user_kyc", {
+            p_user_id: uid,
+            p_status: st,
+            p_remarks: remarks,
+          });
+          if (error) {
+            b.disabled = false;
+            msgEl.className = "alert alert-error";
+            msgEl.textContent = error.message;
+            return;
+          }
+          teamFlash = { type: "success", text: `KYC ${st} for ${sp?.full_name || "salesperson"}.` };
           reload();
+        };
+      });
+      main.querySelectorAll("[data-sp-active]").forEach((b) => {
+        b.onclick = async () => {
+          const [uid, val] = b.getAttribute("data-sp-active").split(":");
+          const { error } = await client.rpc("toggle_team_member_active", {
+            p_user_id: uid,
+            p_is_active: val === "true",
+          });
+          if (error) {
+            msgEl.className = "alert alert-error";
+            msgEl.textContent = error.message;
+            return;
+          }
+          reload();
+        };
+      });
+      main.querySelectorAll("[data-sp-kyc-pdf]").forEach((b) => {
+        b.onclick = () => {
+          const uid = b.getAttribute("data-sp-kyc-pdf");
+          const s = (team || []).find((x) => x.id === uid);
+          const k = kycByUser[uid];
+          if (!s || !k) return;
+          downloadTemplateDocPdf("kyc_summary", `kyc_${s.full_name}`, "Salesperson KYC Verification Summary", [
+            ["Name", s.full_name],
+            ["Email", s.email],
+            ["Mobile", s.mobile || "-"],
+            ["Qualification", k.qualification],
+            ["PAN", k.pan_number],
+            ["Emergency Contact", `${k.emergency_contact_name || "-"} (${k.emergency_contact_mobile || "-"})`],
+            ["Bank / IFSC", `${k.bank_name || "-"} / ${k.bank_ifsc || "-"}`],
+            ["Masked Bank Account", k.bank_account_masked],
+            ["KYC Status", s.kyc_status],
+          ]);
         };
       });
       main.querySelectorAll("[data-set-tgt]").forEach((b) => {
@@ -216,16 +315,29 @@
           if (!amt) return;
           const inc = window.prompt("Incentive % (e.g. 2.5):", "2") || "0";
           const month = new Date().toISOString().slice(0, 7);
-          await client.from("sales_targets").upsert({ user_id: b.getAttribute("data-set-tgt"), period_month: month, target_amount: Number(amt), incentive_rate_percent: Number(inc) }, { onConflict: "user_id,period_month" });
-          alert("Target saved!");
+          const { error } = await client.from("sales_targets").upsert({ user_id: b.getAttribute("data-set-tgt"), period_month: month, target_amount: Number(amt), incentive_rate_percent: Number(inc) }, { onConflict: "user_id,period_month" });
+          if (error) { msgEl.className = "alert alert-error"; msgEl.textContent = error.message; }
+          else { teamFlash = { type: "success", text: `Monthly target (${month}) saved!` }; reload(); }
         };
       });
-      main.querySelectorAll("[data-lv]").forEach((b) => { b.onclick = async () => { const [st, id] = b.getAttribute("data-lv").split(":"); await client.from("leave_requests").update({ status: st, reviewed_by: profile.id }).eq("id", id); reload(); }; });
-      main.querySelectorAll("[data-ex]").forEach((b) => { b.onclick = async () => { const [st, id] = b.getAttribute("data-ex").split(":"); await client.from("expense_claims").update({ status: st, reviewed_by: profile.id }).eq("id", id); reload(); }; });
+      main.querySelectorAll("[data-lv]").forEach((b) => {
+        b.onclick = async () => {
+          const [st, id] = b.getAttribute("data-lv").split(":");
+          const { error } = await client.from("leave_requests").update({ status: st, reviewed_by: profile.id }).eq("id", id);
+          if (error) { msgEl.className = "alert alert-error"; msgEl.textContent = error.message; } else reload();
+        };
+      });
+      main.querySelectorAll("[data-ex]").forEach((b) => {
+        b.onclick = async () => {
+          const [st, id] = b.getAttribute("data-ex").split(":");
+          const { error } = await client.from("expense_claims").update({ status: st, reviewed_by: profile.id }).eq("id", id);
+          if (error) { msgEl.className = "alert alert-error"; msgEl.textContent = error.message; } else reload();
+        };
+      });
       return;
     }
 
-    // 6. PRICE MARKUPS
+    // 6. PRICE MARKUPS (Markup % & Gross Margin % + DPCO/MRP enforcement)
     if (mod === "price_markups") {
       const [{ data: meds }, { data: mks }] = await Promise.all([
         client.from("medicines").select("*").eq("is_active", true).order("brand_name"),
@@ -353,10 +465,11 @@
       return;
     }
 
-    // 9. PROCUREMENT
+    // 9. PROCUREMENT (Suppliers + PO + GRN Post RPC)
     if (mod === "procurement") {
-      const [{ data: sups }, { data: whs }, { data: meds }, { data: grns }] = await Promise.all([
+      const [{ data: sups }, { data: pos }, { data: whs }, { data: meds }, { data: grns }] = await Promise.all([
         client.from("suppliers").select("*").eq("distributor_id", profile.id),
+        client.from("purchase_orders").select("*, suppliers(name)").eq("distributor_id", profile.id).order("created_at", { ascending: false }),
         client.from("warehouses").select("*").eq("owner_id", profile.id),
         client.from("medicines").select("id, brand_name, base_pts").eq("is_active", true),
         client.from("grns").select("*, purchase_orders(po_number)").order("created_at", { ascending: false }),
@@ -408,7 +521,7 @@
       return;
     }
 
-    // 10. SALES RETURNS
+    // 10. SALES RETURNS (Quarantine + Inspect RPC)
     if (mod === "sales_returns") {
       const [{ data: rets }, { data: orders }, { data: batches }] = await Promise.all([
         client.from("sales_returns").select("*, b2b_customers(business_name)").eq("distributor_id", profile.id).order("created_at", { ascending: false }),
@@ -537,7 +650,7 @@
       return;
     }
 
-    // 14. DOCUMENTS & COMPLIANCE
+    // 14. DOCUMENTS & COMPLIANCE (Encrypted Distributor KYC Submission + PDF)
     if (mod === "documents") {
       const { data: kyc } = await client.from("kyc_submissions").select("*").eq("user_id", profile.id).maybeSingle();
       main.innerHTML = `
