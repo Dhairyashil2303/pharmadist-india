@@ -1,5 +1,5 @@
 (function () {
-  const { esc, fmtInr, exportBarHtml, bindExports, renderTable, downloadTemplateDocPdf } = window.PharmaApp;
+  const { esc, fmtInr, fmtCr, teleCardHtml, renderBarTrendSvg, openDetailModal, exportBarHtml, bindExports, renderTable, downloadTemplateDocPdf } = window.PharmaApp;
   let adminFlash = null;
 
   function statusBadge(s) {
@@ -10,49 +10,250 @@
   }
 
   async function renderAdminModule(mod, ctx) {
-    const { client, profile, theme, lookups, main, reload } = ctx;
+    const { client, profile, theme, lookups, main, reload, setModule } = ctx;
 
-    // 1. HQ DASHBOARD
+    // 1. HQ DASHBOARD (Command Telemetry Cards + MoM Chart + Regional Medicine Demand)
     if (mod === "hq_dashboard") {
       const [
         { count: distCnt },
         { count: spCnt },
-        { count: custCnt },
+        { data: custs },
         { count: medCnt },
         { count: pendingKycCnt },
-        { data: orders },
+        { data: allOrders },
+        { data: orderItems },
+        { data: collections },
         { data: batches },
       ] = await Promise.all([
         client.from("profiles").select("*", { count: "exact", head: true }).eq("role", "distributor"),
         client.from("profiles").select("*", { count: "exact", head: true }).eq("role", "salesperson"),
-        client.from("b2b_customers").select("*", { count: "exact", head: true }),
+        client.from("b2b_customers").select("id, business_name, category, outstanding_balance, credit_limit, status"),
         client.from("medicines").select("*", { count: "exact", head: true }).eq("is_active", true),
         client.from("profiles").select("*", { count: "exact", head: true }).in("kyc_status", ["Pending Verification", "Draft"]).neq("role", "admin"),
-        client.from("sales_orders").select("order_number, invoice_number, status, total_amount, created_at").order("created_at", { ascending: false }).limit(20),
+        client.from("sales_orders").select("id, order_number, invoice_number, status, subtotal, gst_amount, total_amount, created_at, b2b_customers(business_name, category)").order("created_at", { ascending: false }),
+        client.from("sales_order_items").select("medicine_id, qty, line_total, medicines(brand_name, medicine_category), sales_orders!inner(status, distributor_id, created_at)"),
+        client.from("collections").select("amount, status, payment_method, collected_at, verified_at"),
         client.from("inventory_batches").select("qty_on_hand, expiry_date").lte("expiry_date", new Date(Date.now() + 90 * 86400000).toISOString().slice(0, 10)),
       ]);
 
-      const totalRev = (orders || []).filter((o) => ["Approved", "Dispatched", "Delivered"].includes(o.status)).reduce((a, o) => a + Number(o.total_amount || 0), 0);
+      const orders = allOrders || [];
+      const approvedStatuses = ["Approved", "Processing", "Partially Fulfilled", "Dispatched", "Delivered"];
+      const fulfilledStatuses = ["Dispatched", "Delivered"];
+      const invoicedOrders = orders.filter((o) => approvedStatuses.includes(o.status));
+      const totalRev = invoicedOrders.reduce((a, o) => a + Number(o.total_amount || 0), 0);
+      const totalGst = invoicedOrders.reduce((a, o) => a + Number(o.gst_amount || 0), 0);
+
+      const eligibleOrders = orders.filter((o) => !["Draft", "Cancelled"].includes(o.status));
+      const fulfilledOrders = orders.filter((o) => fulfilledStatuses.includes(o.status));
+      const otifPct = eligibleOrders.length > 0 ? (fulfilledOrders.length / eligibleOrders.length) * 100 : 0;
+
+      const custList = custs || [];
+      const totalOutstanding = custList.reduce((s, c) => s + Number(c.outstanding_balance || 0), 0);
+      const verifiedCollections = (collections || []).filter((c) => c.status === "Verified").reduce((s, c) => s + Number(c.amount || 0), 0);
+      const dsoDays = totalRev > 0 ? Math.min(365, (totalOutstanding / totalRev) * 30) : 0;
+
+      const instCategories = ["Hospital", "Clinic", "Nursing Home", "Healthcare Institution"];
+      const instCusts = custList.filter((c) => instCategories.includes(c.category));
+      const instPct = custList.length > 0 ? (instCusts.length / custList.length) * 100 : 0;
+
+      const medDemandMap = {};
+      (orderItems || []).forEach((it) => {
+        if (!it.medicines || it.sales_orders?.status === "Rejected" || it.sales_orders?.status === "Cancelled") return;
+        const name = it.medicines.brand_name;
+        if (!medDemandMap[name]) medDemandMap[name] = { name, category: it.medicines.medicine_category, qty: 0, value: 0 };
+        medDemandMap[name].qty += Number(it.qty || 0);
+        medDemandMap[name].value += Number(it.line_total || 0);
+      });
+      const topDemand = Object.values(medDemandMap).sort((a, b) => b.qty - a.qty).slice(0, 6);
+      const maxDemandQty = Math.max(1, ...topDemand.map((d) => d.qty));
+
+      function buildTrendPoints(range) {
+        const now = Date.now();
+        const daysMap = { "1M": 30, "3M": 90, "6M": 180, "1Y": 365, "ALL": 3650 };
+        const cutoff = now - (daysMap[range] || 365) * 86400000;
+        const buckets = {};
+        invoicedOrders
+          .filter((o) => new Date(o.created_at).getTime() >= cutoff)
+          .forEach((o) => {
+            const dt = new Date(o.created_at);
+            const key = range === "1M"
+              ? dt.toLocaleDateString("en-IN", { day: "2-digit", month: "short" })
+              : dt.toLocaleDateString("en-IN", { month: "short", year: "2-digit" });
+            if (!buckets[key]) buckets[key] = { label: key, ts: dt.getTime(), value: 0, secondary: 0, secondaryLabel: "Dispatched/Delivered" };
+            buckets[key].value += Number(o.total_amount || 0);
+            if (fulfilledStatuses.includes(o.status)) buckets[key].secondary += Number(o.total_amount || 0);
+          });
+        return Object.values(buckets).sort((a, b) => a.ts - b.ts);
+      }
+
       const headers = ["Order #", "Invoice #", "Status", "Total (INR)", "Date"];
-      const exportRows = (orders || []).map((o) => [o.order_number, o.invoice_number || "Pending", o.status, Number(o.total_amount || 0).toFixed(2), new Date(o.created_at).toLocaleDateString("en-IN")]);
+      const exportRows = orders.slice(0, 20).map((o) => [o.order_number, o.invoice_number || "Pending", o.status, Number(o.total_amount || 0).toFixed(2), new Date(o.created_at).toLocaleDateString("en-IN")]);
 
       main.innerHTML = `
         <div class="page-head">
-          <div><h1 class="page-title">HQ Executive Dashboard</h1><p class="page-sub">Deterministic Pan-India B2B Distribution & BI (Zero Dummy Data)</p></div>
+          <div><h1 class="page-title">HQ Executive Command Dashboard</h1><p class="page-sub">Pan-India B2B Pharmaceutical Distribution Telemetry, GST Collection & Hospital Supply Chains</p></div>
           ${exportBarHtml("hq")}
         </div>
-        <div class="kpi-grid">
-          <div class="kpi-card"><div class="kpi-label">Distributors</div><div class="kpi-value">${distCnt || 0}</div></div>
-          <div class="kpi-card"><div class="kpi-label">Salespersons</div><div class="kpi-value">${spCnt || 0}</div></div>
-          <div class="kpi-card"><div class="kpi-label">B2B Customers</div><div class="kpi-value">${custCnt || 0}</div></div>
-          <div class="kpi-card"><div class="kpi-label">Active Medicines</div><div class="kpi-value">${medCnt || 0}</div></div>
-          <div class="kpi-card"><div class="kpi-label">Approved Revenue</div><div class="kpi-value">${fmtInr(totalRev)}</div></div>
-          <div class="kpi-card"><div class="kpi-label">Pending KYC</div><div class="kpi-value">${pendingKycCnt || 0}</div></div>
-          <div class="kpi-card"><div class="kpi-label">Near-Expiry Batches (&le;90d)</div><div class="kpi-value">${(batches || []).length}</div></div>
+        <div class="dash-pills">
+          <button type="button" class="dash-pill" data-hq-nav="leaderboards">Distribution Intelligence Engine</button>
+          <button type="button" class="dash-pill" data-hq-nav="central_stock">Central Stock Depot (${(batches || []).length} near-expiry)</button>
+          <button type="button" class="dash-pill dash-pill-primary" data-hq-nav="distributors_kyc">State Franchises &amp; Distributors (${distCnt || 0})</button>
+          <button type="button" class="dash-pill" data-hq-nav="territories">Pan-India Territories</button>
         </div>
-        ${renderTable(headers, (orders || []).map((o) => `<tr><td>${esc(o.order_number)}</td><td>${esc(o.invoice_number || "Pending")}</td><td>${statusBadge(o.status)}</td><td>${fmtInr(o.total_amount)}</td><td>${new Date(o.created_at).toLocaleDateString("en-IN")}</td></tr>`), "No sales orders yet. All KPIs start at 0 until real B2B orders are placed.")}
+
+        <div class="tele-grid">
+          ${teleCardHtml({
+            attr: 'data-hq-card="gross_sales"',
+            title: "Gross Invoiced Sales (YTD)",
+            value: fmtCr(totalRev),
+            sub: `GST Reconciled: ${fmtCr(totalGst)} (${invoicedOrders.length} Invoices)`,
+            subTone: "teal",
+            linkText: "Click for detailed breakdown",
+            tone: "teal",
+            iconHtml: "&#8377;",
+            tooltip: "Click to view Gross Sales & GST invoice breakdown"
+          })}
+          ${teleCardHtml({
+            attr: 'data-hq-card="otif"',
+            title: "All-India OTIF Fill Rate",
+            value: `${otifPct.toFixed(1)}%`,
+            sub: eligibleOrders.length ? `${fulfilledOrders.length} / ${eligibleOrders.length} orders dispatched/delivered` : "No orders recorded yet",
+            subTone: "teal",
+            linkText: "Click for SLA metrics",
+            tone: "teal",
+            iconHtml: "&#9745;",
+            tooltip: "Click to view OTIF SLA breakdown"
+          })}
+          ${teleCardHtml({
+            attr: 'data-hq-card="dso"',
+            title: "Avg Collection DSO",
+            value: `${dsoDays.toFixed(1)} Days`,
+            sub: `Indian Benchmark: 45.0 Days | Due: ${fmtInr(totalOutstanding)}`,
+            subTone: "amber",
+            linkText: "Click for cashflow telemetry",
+            tone: "amber",
+            iconHtml: "&#9201;",
+            tooltip: "Click to view Cashflow & Receivables DSO telemetry"
+          })}
+          ${teleCardHtml({
+            attr: 'data-hq-card="network"',
+            title: "Institutional Network",
+            value: `${instPct.toFixed(1)}%`,
+            sub: `Hospital Chains & Institutional Buyers (${instCusts.length}/${custList.length})`,
+            subTone: "blue",
+            linkText: "Click for network telemetry",
+            tone: "blue",
+            iconHtml: "&#127973;",
+            tooltip: "Click to view Institutional vs Chemist customer breakdown"
+          })}
+        </div>
+
+        <div class="split-grid">
+          <div class="card" style="margin-bottom:0;">
+            <div class="panel-head">
+              <div>
+                <h2 class="panel-title">Monthly Invoiced Sales &amp; Dispatch Trend (MoM)</h2>
+                <p class="panel-sub">Aggregated deterministic revenue performance in Indian Rupees (&#8377;)</p>
+              </div>
+              <div class="tf-tabs" id="hq-tf-tabs">
+                ${["1M", "3M", "6M", "1Y", "ALL"].map((t, i) => `<button type="button" class="tf-btn ${i === 0 ? "active" : ""}" data-tf="${t}">${t}</button>`).join("")}
+              </div>
+            </div>
+            <div id="hq-trend-chart">${renderBarTrendSvg(buildTrendPoints("1M"), "No Sales Data Available", "Start adding order dispatches and sales transactions to generate visual analytics.")}</div>
+          </div>
+
+          <div class="card" style="margin-bottom:0;cursor:pointer;" id="hq-demand-card" title="Click to open Medicine Master &amp; Orders">
+            <div class="panel-head">
+              <div>
+                <h2 class="panel-title">Regional Medicine Demand</h2>
+                <p class="panel-sub">Top ordered SKUs across territories</p>
+              </div>
+              <span class="badge badge-info">${topDemand.length} SKUs</span>
+            </div>
+            ${
+              topDemand.length === 0
+                ? `<div class="chart-empty"><strong>No Regional Demand Recorded</strong><span style="font-size:12px;">Orders placed by regional distributors and salespersons will appear here.</span></div>`
+                : `<div class="hbar-list">${topDemand.map((d) => `
+                    <div class="hbar-row">
+                      <div class="hbar-meta"><strong>${esc(d.name)}</strong><span>${d.qty} units (${fmtInr(d.value)})</span></div>
+                      <div class="hbar-track"><div class="hbar-fill" style="width:${Math.max(4, Math.round((d.qty / maxDemandQty) * 100))}%"></div></div>
+                    </div>`).join("")}</div>`
+            }
+          </div>
+        </div>
+
+        <div class="kpi-grid">
+          <button type="button" class="kpi-card" style="cursor:pointer;text-align:left;" data-hq-nav="distributors_kyc"><div class="kpi-label">Distributors</div><div class="kpi-value">${distCnt || 0}</div></button>
+          <button type="button" class="kpi-card" style="cursor:pointer;text-align:left;" data-hq-nav="sales_hierarchy"><div class="kpi-label">Salespersons</div><div class="kpi-value">${spCnt || 0}</div></button>
+          <button type="button" class="kpi-card" style="cursor:pointer;text-align:left;" data-hq-nav="b2b_customers"><div class="kpi-label">B2B Customers</div><div class="kpi-value">${custList.length}</div></button>
+          <button type="button" class="kpi-card" style="cursor:pointer;text-align:left;" data-hq-nav="medicine_master"><div class="kpi-label">Active Medicines</div><div class="kpi-value">${medCnt || 0}</div></button>
+          <button type="button" class="kpi-card" style="cursor:pointer;text-align:left;" data-hq-nav="compliance"><div class="kpi-label">Pending KYC</div><div class="kpi-value">${pendingKycCnt || 0}</div></button>
+        </div>
+
+        ${renderTable(headers, orders.slice(0, 20).map((o) => `<tr><td>${esc(o.order_number)}</td><td>${esc(o.invoice_number || "Pending")}</td><td>${statusBadge(o.status)}</td><td>${fmtInr(o.total_amount)}</td><td>${new Date(o.created_at).toLocaleDateString("en-IN")}</td></tr>`), "No sales orders yet. All KPIs start at 0 until real B2B orders are placed.")}
       `;
       bindExports(main, "hq", "hq_dashboard_orders", "HQ Dashboard Orders", headers, exportRows);
+
+      main.querySelectorAll("[data-hq-nav]").forEach((el) => {
+        el.onclick = () => setModule(el.getAttribute("data-hq-nav"));
+      });
+      document.getElementById("hq-demand-card").onclick = () => setModule("orders_tx");
+
+      main.querySelectorAll("#hq-tf-tabs [data-tf]").forEach((btn) => {
+        btn.onclick = () => {
+          main.querySelectorAll("#hq-tf-tabs [data-tf]").forEach((x) => x.classList.remove("active"));
+          btn.classList.add("active");
+          document.getElementById("hq-trend-chart").innerHTML = renderBarTrendSvg(
+            buildTrendPoints(btn.getAttribute("data-tf")),
+            "No Sales Data Available",
+            "Start adding order dispatches and sales transactions to generate visual analytics."
+          );
+        };
+      });
+
+      main.querySelectorAll("[data-hq-card]").forEach((card) => {
+        card.onclick = () => {
+          const type = card.getAttribute("data-hq-card");
+          if (type === "gross_sales") {
+            const subTot = invoicedOrders.reduce((s, o) => s + Number(o.subtotal || 0), 0);
+            openDetailModal(
+              "Gross Invoiced Sales & GST Breakdown",
+              `Total Approved Revenue: ${fmtInr(totalRev)} | Reconciled GST: ${fmtInr(totalGst)}`,
+              renderTable(["Order #", "Invoice #", "Customer", "Subtotal", "GST", "Total"], invoicedOrders.slice(0, 10).map((o) => `<tr><td>${esc(o.order_number)}</td><td>${esc(o.invoice_number || "-")}</td><td>${esc(o.b2b_customers?.business_name || "-")}</td><td>${fmtInr(o.subtotal)}</td><td>${fmtInr(o.gst_amount)}</td><td>${fmtInr(o.total_amount)}</td></tr>`), `Taxable Subtotal across ${invoicedOrders.length} invoices: ${fmtInr(subTot)}`),
+              "Open Orders & Transactions",
+              () => setModule("orders_tx")
+            );
+          } else if (type === "otif") {
+            const statusCounts = ["Submitted", "Approved", "Dispatched", "Delivered", "Rejected"].map((st) => [st, orders.filter((o) => o.status === st).length]);
+            openDetailModal(
+              "All-India OTIF SLA Breakdown",
+              `Fulfillment Fill Rate: ${otifPct.toFixed(1)}% (${fulfilledOrders.length} Dispatched/Delivered out of ${eligibleOrders.length} eligible orders)`,
+              renderTable(["Order Stage", "Count", "Share %"], statusCounts.map(([st, c]) => `<tr><td>${statusBadge(st)}</td><td><strong>${c}</strong></td><td>${orders.length ? ((c / orders.length) * 100).toFixed(1) : "0.0"}%</td></tr>`)),
+              "Open Orders & Transactions",
+              () => setModule("orders_tx")
+            );
+          } else if (type === "dso") {
+            openDetailModal(
+              "Cashflow & Collection DSO Telemetry",
+              `Calculated DSO: ${dsoDays.toFixed(1)} Days (Indian Pharma Benchmark: 45.0 Days)`,
+              `<div class="kpi-grid"><div class="kpi-card"><div class="kpi-label">Verified Collections</div><div class="kpi-value">${fmtInr(verifiedCollections)}</div></div><div class="kpi-card"><div class="kpi-label">Outstanding Receivables</div><div class="kpi-value">${fmtInr(totalOutstanding)}</div></div></div>` +
+              renderTable(["Customer", "Outstanding", "Credit Limit"], custList.filter((c) => Number(c.outstanding_balance || 0) > 0).slice(0, 10).map((c) => `<tr><td>${esc(c.business_name)}</td><td>${fmtInr(c.outstanding_balance)}</td><td>${fmtInr(c.credit_limit)}</td></tr>`), "No outstanding receivables recorded."),
+              "Open Credit Ageing Report",
+              () => setModule("reports")
+            );
+          } else if (type === "network") {
+            const catMap = {};
+            custList.forEach((c) => { catMap[c.category] = (catMap[c.category] || 0) + 1; });
+            openDetailModal(
+              "Institutional & Retail B2B Network Mix",
+              `Institutional Buyers: ${instCusts.length} of ${custList.length} (${instPct.toFixed(1)}%)`,
+              renderTable(["B2B Category", "Accounts", "Type"], Object.entries(catMap).map(([cat, cnt]) => `<tr><td><strong>${esc(cat)}</strong></td><td>${cnt}</td><td>${instCategories.includes(cat) ? '<span class="badge badge-info">Institutional</span>' : '<span class="badge badge-neutral">Retail B2B</span>'}</td></tr>`), "No B2B customer accounts registered yet."),
+              "Open B2B Customer Network",
+              () => setModule("b2b_customers")
+            );
+          }
+        };
+      });
       return;
     }
 

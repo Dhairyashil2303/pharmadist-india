@@ -31,6 +31,129 @@ window.PharmaApp = (function () {
     return "₹" + num.toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
   }
 
+  function fmtCr(n) {
+    const num = Number(n || 0);
+    if (num === 0) return "₹0.00 Cr";
+    if (Math.abs(num) >= 10000000) return "₹" + (num / 10000000).toFixed(2) + " Cr";
+    if (Math.abs(num) >= 100000) return "₹" + (num / 100000).toFixed(2) + " Lakh";
+    return fmtInr(num);
+  }
+
+  function teleCardHtml(opts) {
+    const tone = opts.tone || "teal";
+    const linkTone = opts.linkTone || tone;
+    const subTone = opts.subTone || tone;
+    return `
+      <button type="button" class="tele-card" ${opts.attr || ""} ${opts.tooltip ? `title="${esc(opts.tooltip)}"` : ""}>
+        <span class="tele-top" style="width:100%;">
+          <span class="tele-title">${esc(opts.title)}</span>
+          <span class="tele-icon ${esc(tone)}">${opts.iconHtml || ""}</span>
+        </span>
+        <span class="tele-val" style="display:block;">${esc(opts.value)}</span>
+        <span class="tele-sub ${esc(subTone)}" style="display:block;">${esc(opts.sub || "")}</span>
+        <span class="tele-link ${esc(linkTone)}">${esc(opts.linkText || "View details")} &nearr;</span>
+      </button>
+    `;
+  }
+
+  function renderBarTrendSvg(points, emptyTitle, emptySub) {
+    if (!points || points.length === 0 || points.every((p) => p.value === 0 && (p.secondary || 0) === 0)) {
+      return `
+        <div class="chart-empty">
+          <svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="#69798B" stroke-width="1.6">
+            <path d="M22 12h-6l-2 3h-4l-2-3H2"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/>
+          </svg>
+          <strong>${esc(emptyTitle || "No Sales Data Available")}</strong>
+          <span style="font-size:12px;">${esc(emptySub || "Start adding order dispatches and sales transactions to generate visual analytics.")}</span>
+        </div>
+      `;
+    }
+
+    const w = 640;
+    const h = 230;
+    const padL = 56;
+    const padR = 18;
+    const padT = 18;
+    const padB = 34;
+    const plotW = w - padL - padR;
+    const plotH = h - padT - padB;
+    const maxVal = Math.max(1, ...points.map((p) => Math.max(p.value || 0, p.secondary || 0)));
+    const step = plotW / points.length;
+    const barW = Math.min(34, Math.max(12, step * 0.42));
+
+    let grid = "";
+    for (let i = 0; i <= 4; i++) {
+      const y = padT + (plotH * i) / 4;
+      const tickVal = maxVal * (1 - i / 4);
+      grid += `<line x1="${padL}" y1="${y}" x2="${w - padR}" y2="${y}" stroke="#E6EBF0" stroke-dasharray="3,3" />`;
+      grid += `<text x="${padL - 8}" y="${y + 4}" text-anchor="end" font-size="10" fill="#69798B">${esc(fmtCr(tickVal).replace("₹", ""))}</text>`;
+    }
+
+    let bars = "";
+    const linePts = [];
+    points.forEach((p, idx) => {
+      const cx = padL + step * idx + step / 2;
+      const bh = ((p.value || 0) / maxVal) * plotH;
+      const y = padT + plotH - bh;
+      bars += `<g><rect x="${cx - barW / 2}" y="${y}" width="${barW}" height="${Math.max(2, bh)}" rx="4" fill="#079B83" opacity="0.88"><title>${esc(p.label)}: ${esc(fmtInr(p.value))}${p.secondaryLabel ? ` | ${p.secondaryLabel}: ${fmtInr(p.secondary)}` : ""}</title></rect>`;
+      if (p.secondary !== undefined) {
+        const sy = padT + plotH - ((p.secondary || 0) / maxVal) * plotH;
+        linePts.push(`${cx},${sy}`);
+      }
+      bars += `<text x="${cx}" y="${h - 12}" text-anchor="middle" font-size="10" fill="#69798B">${esc(p.label)}</text></g>`;
+    });
+
+    const lineSvg = linePts.length > 1
+      ? `<polyline fill="none" stroke="#2785CE" stroke-width="2.2" points="${linePts.join(" ")}" />`
+      : "";
+
+    return `
+      <div class="svg-chart-wrap">
+        <svg viewBox="0 0 ${w} ${h}" style="width:100%;max-height:240px;display:block;">
+          ${grid}
+          ${bars}
+          ${lineSvg}
+        </svg>
+        <div style="display:flex;gap:16px;font-size:11px;color:var(--text-secondary);margin-top:6px;">
+          <span style="display:inline-flex;align-items:center;gap:5px;"><span style="width:10px;height:10px;border-radius:2px;background:#079B83;display:inline-block;"></span> Invoiced Sales</span>
+          ${linePts.length > 1 ? `<span style="display:inline-flex;align-items:center;gap:5px;"><span style="width:12px;height:2.5px;background:#2785CE;display:inline-block;"></span> Dispatched / Verified</span>` : ""}
+        </div>
+      </div>
+    `;
+  }
+
+  function openDetailModal(title, subtitle, bodyHtml, actionLabel, onAction) {
+    const existing = document.getElementById("pharma-detail-modal");
+    if (existing) existing.remove();
+    const wrap = document.createElement("div");
+    wrap.id = "pharma-detail-modal";
+    wrap.className = "modal-backdrop";
+    wrap.innerHTML = `
+      <div class="modal-box">
+        <div class="panel-head">
+          <div>
+            <h2 class="panel-title" style="font-size:17px;">${esc(title)}</h2>
+            ${subtitle ? `<p class="panel-sub">${esc(subtitle)}</p>` : ""}
+          </div>
+          <button type="button" class="btn btn-outline btn-sm" id="pdm-close">Close</button>
+        </div>
+        <div>${bodyHtml}</div>
+        <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:16px;">
+          ${actionLabel ? `<button type="button" class="btn btn-primary btn-sm" id="pdm-act">${esc(actionLabel)} &rarr;</button>` : ""}
+          <button type="button" class="btn btn-outline btn-sm" id="pdm-close-2">Done</button>
+        </div>
+      </div>
+    `;
+    document.body.appendChild(wrap);
+    const close = () => wrap.remove();
+    wrap.onclick = (e) => { if (e.target === wrap) close(); };
+    document.getElementById("pdm-close").onclick = close;
+    document.getElementById("pdm-close-2").onclick = close;
+    if (actionLabel && onAction) {
+      document.getElementById("pdm-act").onclick = () => { close(); onAction(); };
+    }
+  }
+
   async function initSupabase() {
     if (sb) return sb;
     let url = SUPABASE_FALLBACK_URL;
@@ -355,7 +478,21 @@ window.PharmaApp = (function () {
       }
 
       main.innerHTML = `<div class="card" style="color:var(--text-secondary);">Loading module...</div>`;
-      await renderModule(currentModule, { client, profile: currentProfile, theme, lookups: lookupMap, main, reload: loadContent, setModule: (m) => { currentModule = m; drawNav(); loadContent(); } });
+      await renderModule(currentModule, {
+        client,
+        profile: currentProfile,
+        theme,
+        lookups: lookupMap,
+        main,
+        reload: loadContent,
+        setModule: (m) => {
+          currentModule = m;
+          const nextUrl = `${window.location.pathname}?m=${encodeURIComponent(currentModule)}`;
+          window.history.replaceState({}, "", nextUrl);
+          drawNav();
+          loadContent();
+        },
+      });
     }
 
     drawNav();
@@ -365,6 +502,10 @@ window.PharmaApp = (function () {
   return {
     esc,
     fmtInr,
+    fmtCr,
+    teleCardHtml,
+    renderBarTrendSvg,
+    openDetailModal,
     initSupabase,
     loadTheme,
     exportCsv,

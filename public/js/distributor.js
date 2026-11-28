@@ -1,5 +1,5 @@
 (function () {
-  const { esc, fmtInr, exportBarHtml, bindExports, renderTable, downloadTemplateDocPdf } = window.PharmaApp;
+  const { esc, fmtInr, fmtCr, teleCardHtml, renderBarTrendSvg, openDetailModal, exportBarHtml, bindExports, renderTable, downloadTemplateDocPdf } = window.PharmaApp;
   let teamFlash = null;
 
   function statusBadge(s) {
@@ -10,30 +10,193 @@
   }
 
   async function renderDistributorModule(mod, ctx) {
-    const { client, profile, lookups, main, reload } = ctx;
+    const { client, profile, lookups, main, reload, setModule } = ctx;
 
-    // 1. TERRITORY DASHBOARD
+    // 1. TERRITORY DASHBOARD (Clickable Telemetry Cards + Inbound Queue + Sales Team Quota + Trend Chart)
     if (mod === "territory_dashboard") {
-      const [{ count: teamCnt }, { count: custCnt }, { data: orders }, { data: batches }] = await Promise.all([
-        client.from("profiles").select("*", { count: "exact", head: true }).eq("parent_distributor_id", profile.id),
-        client.from("b2b_customers").select("*", { count: "exact", head: true }).eq("distributor_id", profile.id),
-        client.from("sales_orders").select("order_number, invoice_number, status, total_amount, is_distributor_direct_sale").eq("distributor_id", profile.id).order("created_at", { ascending: false }),
+      const monthKey = new Date().toISOString().slice(0, 7);
+      const [
+        { data: team },
+        { data: custs },
+        { data: orders },
+        { data: batches },
+        { data: markups },
+        { data: targets },
+      ] = await Promise.all([
+        client.from("profiles").select("id, full_name, kyc_status, is_active").eq("parent_distributor_id", profile.id).order("full_name"),
+        client.from("b2b_customers").select("id, created_by").eq("distributor_id", profile.id),
+        client.from("sales_orders").select("id, order_number, invoice_number, status, total_amount, subtotal, gst_amount, is_distributor_direct_sale, salesperson_id, created_at, b2b_customers(business_name)").eq("distributor_id", profile.id).order("created_at", { ascending: false }),
         client.from("inventory_batches").select("qty_on_hand, warehouses!inner(owner_id)").eq("warehouses.owner_id", profile.id),
+        client.from("distributor_price_markups").select("markup_percent").eq("distributor_id", profile.id),
+        client.from("sales_targets").select("user_id, target_amount, achieved_amount, period_month").eq("period_month", monthKey),
       ]);
-      const rev = (orders || []).filter((o) => ["Approved", "Dispatched", "Delivered"].includes(o.status)).reduce((s, o) => s + Number(o.total_amount || 0), 0);
+
+      const orderList = orders || [];
+      const approvedStatuses = ["Approved", "Processing", "Partially Fulfilled", "Dispatched", "Delivered"];
+      const approvedOrders = orderList.filter((o) => approvedStatuses.includes(o.status));
+      const rev = approvedOrders.reduce((s, o) => s + Number(o.total_amount || 0), 0);
+      const pendingOrders = orderList.filter((o) => ["Submitted", "Draft"].includes(o.status));
       const stockUnits = (batches || []).reduce((s, b) => s + Number(b.qty_on_hand || 0), 0);
 
+      const mkList = markups || [];
+      const avgMarkup = mkList.length > 0 ? mkList.reduce((s, m) => s + Number(m.markup_percent || 0), 0) / mkList.length : 0;
+
+      const repList = team || [];
+      const approvedReps = repList.filter((r) => r.kyc_status === "Approved").length;
+      const targetByUser = Object.fromEntries((targets || []).map((t) => [t.user_id, t]));
+      const custByRep = {};
+      (custs || []).forEach((c) => {
+        if (c.created_by) custByRep[c.created_by] = (custByRep[c.created_by] || 0) + 1;
+      });
+      const revByRep = {};
+      approvedOrders.forEach((o) => {
+        if (!o.is_distributor_direct_sale && o.salesperson_id) {
+          revByRep[o.salesperson_id] = (revByRep[o.salesperson_id] || 0) + Number(o.total_amount || 0);
+        }
+      });
+
+      const buckets = {};
+      approvedOrders.forEach((o) => {
+        const dt = new Date(o.created_at);
+        const key = dt.toLocaleDateString("en-IN", { month: "short", year: "2-digit" });
+        if (!buckets[key]) buckets[key] = { label: key, ts: dt.getTime(), value: 0, secondary: 0, secondaryLabel: "Dispatched" };
+        buckets[key].value += Number(o.total_amount || 0);
+        if (["Dispatched", "Delivered"].includes(o.status)) buckets[key].secondary += Number(o.total_amount || 0);
+      });
+      const trendPts = Object.values(buckets).sort((a, b) => a.ts - b.ts);
+
       main.innerHTML = `
-        <div class="page-head"><div><h1 class="page-title">Territory Dashboard</h1><p class="page-sub">Distributor Operations & Deterministic BI</p></div></div>
-        <div class="kpi-grid">
-          <div class="kpi-card"><div class="kpi-label">Sales Team</div><div class="kpi-value">${teamCnt || 0}</div></div>
-          <div class="kpi-card"><div class="kpi-label">B2B Customers</div><div class="kpi-value">${custCnt || 0}</div></div>
-          <div class="kpi-card"><div class="kpi-label">Territory Stock Units</div><div class="kpi-value">${stockUnits}</div></div>
-          <div class="kpi-card"><div class="kpi-label">Territory Orders</div><div class="kpi-value">${(orders || []).length}</div></div>
-          <div class="kpi-card"><div class="kpi-label">Approved Revenue</div><div class="kpi-value">${fmtInr(rev)}</div></div>
+        <div class="page-head">
+          <div><h1 class="page-title">Territory Command Dashboard</h1><p class="page-sub">Distributor Operations, Order Queue, Medical Rep Performance &amp; Deterministic BI</p></div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;">
+            <button type="button" class="btn btn-outline btn-sm" data-d-nav="place_order">+ Place Order</button>
+            <button type="button" class="btn btn-primary btn-sm" data-d-nav="territory_stock">Stock: ${stockUnits} Units</button>
+          </div>
         </div>
-        ${renderTable(["Order #", "Invoice #", "Mode", "Status", "Total"], (orders || []).slice(0, 15).map((o) => `<tr><td><strong>${esc(o.order_number)}</strong></td><td>${esc(o.invoice_number || "Pending")}</td><td>${o.is_distributor_direct_sale ? "Direct Field" : "Sales Team"}</td><td>${statusBadge(o.status)}</td><td>${fmtInr(o.total_amount)}</td></tr>`))}
+
+        <div class="tele-grid">
+          ${teleCardHtml({
+            attr: 'data-d-card="revenue"',
+            title: "Territory Gross Sales",
+            value: fmtCr(rev),
+            sub: `Regional Invoiced Volume: ${fmtInr(rev)}`,
+            subTone: "teal",
+            linkText: "Click for revenue breakdown",
+            tone: "teal",
+            iconHtml: "&#8377;"
+          })}
+          ${teleCardHtml({
+            attr: 'data-d-nav="order_approval"',
+            title: "Pending Order Queue",
+            value: `${pendingOrders.length} Orders`,
+            sub: pendingOrders.length === 0 ? "Queue Clear" : `${pendingOrders.length} awaiting FEFO verification`,
+            subTone: "amber",
+            linkText: "Click for order queue details",
+            linkTone: "amber",
+            tone: "amber",
+            iconHtml: "&#9201;"
+          })}
+          ${teleCardHtml({
+            attr: 'data-d-nav="sales_team"',
+            title: "Medical Rep Force",
+            value: `${repList.length} Reps`,
+            sub: `${approvedReps} KYC Approved • Active in Territory`,
+            subTone: "teal",
+            linkText: "Click for team breakdown",
+            linkTone: "blue",
+            tone: "blue",
+            iconHtml: "&#128101;"
+          })}
+          ${teleCardHtml({
+            attr: 'data-d-nav="price_markups"',
+            title: "Avg Territory Markup",
+            value: `${avgMarkup.toFixed(1)}%`,
+            sub: mkList.length ? `DPCO Compliant Margin (${mkList.length} SKUs priced)` : "No custom markups configured yet",
+            subTone: "teal",
+            linkText: "Click for pricing analysis",
+            tone: "teal",
+            iconHtml: "%"
+          })}
+        </div>
+
+        <div class="split-grid-eq">
+          <div class="card" style="margin-bottom:0;">
+            <div class="panel-head">
+              <div>
+                <h2 class="panel-title">Inbound Clinic &amp; Hospital Orders</h2>
+                <p class="panel-sub">Orders submitted for FEFO stock allocation</p>
+              </div>
+              <button type="button" class="btn btn-outline btn-sm" data-d-nav="order_approval">Verify Orders &rarr;</button>
+            </div>
+            ${renderTable(
+              ["Order #", "Hospital / Chemist Account", "Total Amount (₹)", "Status"],
+              pendingOrders.slice(0, 8).map((o) => `<tr><td><strong>${esc(o.order_number)}</strong></td><td>${esc(o.b2b_customers?.business_name || "-")}</td><td>${fmtInr(o.total_amount)}</td><td>${statusBadge(o.status)}</td></tr>`),
+              "No inbound clinic orders in queue."
+            )}
+          </div>
+
+          <div class="card" style="margin-bottom:0;">
+            <div class="panel-head">
+              <div>
+                <h2 class="panel-title">Territory Medical Sales Team</h2>
+                <p class="panel-sub">Live approved revenue &amp; ${esc(monthKey)} quota attainment</p>
+              </div>
+              <button type="button" class="btn btn-outline btn-sm" data-d-nav="sales_team">Manage Team &rarr;</button>
+            </div>
+            ${
+              repList.length === 0
+                ? `<div class="chart-empty"><strong>No Salespersons Added Yet</strong><span style="font-size:12px;">Click "Manage Team" to add &amp; provision your sales representatives.</span></div>`
+                : `<div class="rep-list">${repList.map((r) => {
+                    const repRev = revByRep[r.id] || 0;
+                    const tgt = targetByUser[r.id];
+                    const quotaPct = tgt && Number(tgt.target_amount) > 0 ? ((Number(tgt.achieved_amount || repRev) / Number(tgt.target_amount)) * 100).toFixed(0) + "% Quota" : "No Target";
+                    return `
+                      <div class="rep-row" data-d-nav="sales_team">
+                        <div>
+                          <strong>${esc(r.full_name)}</strong>
+                          <div style="font-size:11.5px;color:var(--text-secondary);">${custByRep[r.id] || 0} Accounts &bull; KYC: ${esc(r.kyc_status)}</div>
+                        </div>
+                        <div style="text-align:right;">
+                          <div style="font-weight:700;color:var(--primary-color);">${fmtCr(repRev)}</div>
+                          <span class="badge badge-info" style="margin-top:2px;">${esc(quotaPct)}</span>
+                        </div>
+                      </div>`;
+                  }).join("")}</div>`
+            }
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="panel-head">
+            <div>
+              <h2 class="panel-title">Territory Monthly Sales &amp; Dispatch Trend</h2>
+              <p class="panel-sub">B2B Customers: ${(custs || []).length} | Territory Stock Units: ${stockUnits}</p>
+            </div>
+            <button type="button" class="btn btn-outline btn-sm" data-d-nav="analytics">Full Analytics &rarr;</button>
+          </div>
+          ${renderBarTrendSvg(trendPts, "No Territory Sales Data Yet", "Approved direct or sales-team orders will automatically plot monthly trends here.")}
+        </div>
+
+        ${renderTable(["Order #", "Invoice #", "Mode", "Status", "Total"], orderList.slice(0, 15).map((o) => `<tr><td><strong>${esc(o.order_number)}</strong></td><td>${esc(o.invoice_number || "Pending")}</td><td>${o.is_distributor_direct_sale ? "Direct Field" : "Sales Team"}</td><td>${statusBadge(o.status)}</td><td>${fmtInr(o.total_amount)}</td></tr>`))}
       `;
+
+      main.querySelectorAll("[data-d-nav]").forEach((el) => {
+        el.onclick = () => setModule(el.getAttribute("data-d-nav"));
+      });
+      main.querySelectorAll('[data-d-card="revenue"]').forEach((el) => {
+        el.onclick = () => {
+          const directRev = approvedOrders.filter((o) => o.is_distributor_direct_sale).reduce((s, o) => s + Number(o.total_amount || 0), 0);
+          const teamRev = rev - directRev;
+          openDetailModal(
+            "Territory Revenue Breakdown",
+            `Total Approved Revenue: ${fmtInr(rev)} (${approvedOrders.length} Orders)`,
+            `<div class="kpi-grid"><div class="kpi-card"><div class="kpi-label">Direct Field Sales</div><div class="kpi-value">${fmtInr(directRev)}</div></div><div class="kpi-card"><div class="kpi-label">Sales Team Sales</div><div class="kpi-value">${fmtInr(teamRev)}</div></div></div>` +
+            renderTable(["Order #", "Invoice #", "Customer", "Mode", "Total"], approvedOrders.slice(0, 10).map((o) => `<tr><td>${esc(o.order_number)}</td><td>${esc(o.invoice_number || "-")}</td><td>${esc(o.b2b_customers?.business_name || "-")}</td><td>${o.is_distributor_direct_sale ? "Direct" : "Team"}</td><td>${fmtInr(o.total_amount)}</td></tr>`), "No approved territory invoices yet."),
+            "Open Analytics & Reports",
+            () => setModule("analytics")
+          );
+        };
+      });
       return;
     }
 

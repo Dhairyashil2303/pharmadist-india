@@ -1,5 +1,5 @@
 (function () {
-  const { esc, fmtInr, exportBarHtml, bindExports, renderTable, downloadTemplateDocPdf } = window.PharmaApp;
+  const { esc, fmtInr, fmtCr, teleCardHtml, renderBarTrendSvg, exportBarHtml, bindExports, renderTable, downloadTemplateDocPdf } = window.PharmaApp;
   let spDocFlash = null;
 
   function statusBadge(s) {
@@ -10,32 +10,185 @@
   }
 
   async function renderSalespersonModule(mod, ctx) {
-    const { client, profile, lookups, main, reload } = ctx;
+    const { client, profile, lookups, main, reload, setModule } = ctx;
     const distId = profile.parent_distributor_id || profile.id;
     const isDirectDist = profile.role === "distributor";
 
-    // 1. MY DASHBOARD
+    // 1. MY DASHBOARD (Target Progress Bar + 4 Clickable Cards + Monthly Chart + Recent Orders Log)
     if (mod === "my_dashboard") {
-      const [{ count: custCnt }, { data: orders }, { count: dcrCnt }, { data: cols }] = await Promise.all([
-        client.from("b2b_customers").select("*", { count: "exact", head: true }).eq("distributor_id", distId),
-        client.from("sales_orders").select("order_number, status, total_amount").eq("salesperson_id", profile.id).order("created_at", { ascending: false }),
-        client.from("daily_call_reports").select("*", { count: "exact", head: true }).eq("salesperson_id", profile.id),
+      const monthKey = new Date().toISOString().slice(0, 7);
+      const [{ data: custs }, { data: orders }, { data: dcrs }, { data: cols }, { data: tgtRow }] = await Promise.all([
+        client.from("b2b_customers").select("id, status").eq("distributor_id", distId),
+        client.from("sales_orders").select("id, order_number, invoice_number, status, subtotal, gst_amount, total_amount, created_at, b2b_customers(business_name)").eq("salesperson_id", profile.id).order("created_at", { ascending: false }),
+        client.from("daily_call_reports").select("outcome, visit_date, order_value").eq("salesperson_id", profile.id),
         client.from("collections").select("amount, status").eq("salesperson_id", profile.id),
+        client.from("sales_targets").select("*").eq("user_id", profile.id).eq("period_month", monthKey).maybeSingle(),
       ]);
-      const orderVal = (orders || []).reduce((s, o) => s + Number(o.total_amount || 0), 0);
-      const colVal = (cols || []).filter((c) => c.status === "Verified").reduce((s, c) => s + Number(c.amount || 0), 0);
+
+      const orderList = orders || [];
+      const approvedStatuses = ["Approved", "Processing", "Partially Fulfilled", "Dispatched", "Delivered"];
+      const approvedOrders = orderList.filter((o) => approvedStatuses.includes(o.status));
+      const approvedOrderVal = approvedOrders.reduce((s, o) => s + Number(o.total_amount || 0), 0);
+      const colList = cols || [];
+      const colVal = colList.filter((c) => c.status === "Verified").reduce((s, c) => s + Number(c.amount || 0), 0);
+      const pendingColVal = colList.filter((c) => c.status === "Pending Verification").reduce((s, c) => s + Number(c.amount || 0), 0);
+
+      const custList = custs || [];
+      const approvedCustCnt = custList.filter((c) => c.status === "approved").length;
+      const targetAmt = Number(tgtRow?.target_amount || 0);
+      const achievedAmt = Number(tgtRow?.achieved_amount || 0) > 0 ? Number(tgtRow.achieved_amount) : approvedOrderVal;
+      const incentivePct = Number(tgtRow?.incentive_rate_percent || 0);
+      const estEarnings = (achievedAmt * incentivePct) / 100;
+      const targetPct = targetAmt > 0 ? Math.min(100, (achievedAmt / targetAmt) * 100) : 0;
+
+      const buckets = {};
+      orderList.forEach((o) => {
+        const dt = new Date(o.created_at);
+        const key = dt.toLocaleDateString("en-IN", { month: "short", year: "2-digit" });
+        if (!buckets[key]) buckets[key] = { label: key, ts: dt.getTime(), value: 0, secondary: 0, secondaryLabel: "Approved" };
+        buckets[key].value += Number(o.total_amount || 0);
+        if (approvedStatuses.includes(o.status)) buckets[key].secondary += Number(o.total_amount || 0);
+      });
+      const trendPts = Object.values(buckets).sort((a, b) => a.ts - b.ts);
+
+      const dcrCounts = {};
+      (dcrs || []).forEach((d) => { dcrCounts[d.outcome] = (dcrCounts[d.outcome] || 0) + 1; });
+      const dcrMax = Math.max(1, ...Object.values(dcrCounts));
+
+      function mapApproval(st) {
+        if (approvedStatuses.includes(st)) return statusBadge("Approved");
+        if (["Rejected", "Cancelled"].includes(st)) return statusBadge(st);
+        return statusBadge("Pending");
+      }
+      function mapDelivery(st) {
+        if (st === "Delivered") return statusBadge("Delivered");
+        if (st === "Dispatched") return `<span class="badge badge-info">Dispatched</span>`;
+        if (["Approved", "Processing", "Partially Fulfilled"].includes(st)) return `<span class="badge badge-info">Ready</span>`;
+        if (["Rejected", "Cancelled"].includes(st)) return `<span class="badge badge-neutral">Closed</span>`;
+        return `<span class="badge badge-neutral">Awaiting</span>`;
+      }
 
       main.innerHTML = `
-        <div class="page-head"><div><h1 class="page-title">My Field Sales Dashboard</h1><p class="page-sub">${isDirectDist ? "Distributor Direct Field-Sales Mode" : "Medical Representative Operations"}</p></div></div>
-        <div class="kpi-grid">
-          <div class="kpi-card"><div class="kpi-label">Territory B2B Customers</div><div class="kpi-value">${custCnt || 0}</div></div>
-          <div class="kpi-card"><div class="kpi-label">My Orders</div><div class="kpi-value">${(orders || []).length}</div></div>
-          <div class="kpi-card"><div class="kpi-label">Order Value</div><div class="kpi-value">${fmtInr(orderVal)}</div></div>
-          <div class="kpi-card"><div class="kpi-label">Verified Collections</div><div class="kpi-value">${fmtInr(colVal)}</div></div>
-          <div class="kpi-card"><div class="kpi-label">DCR Visits</div><div class="kpi-value">${dcrCnt || 0}</div></div>
+        <div class="page-head">
+          <div><h1 class="page-title">My Field Sales Dashboard</h1><p class="page-sub">${isDirectDist ? "Distributor Direct Field-Sales Mode" : "Medical Representative Operations"}</p></div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;">
+            <button type="button" class="btn btn-outline btn-sm" data-s-nav="dcr">Log DCR (${(dcrs || []).length})</button>
+            <button type="button" class="btn btn-primary btn-sm" data-s-nav="place_order">+ Place B2B Order</button>
+          </div>
         </div>
-        ${renderTable(["Order #", "Status", "Total (₹)"], (orders || []).slice(0, 10).map((o) => `<tr><td><strong>${esc(o.order_number)}</strong></td><td>${statusBadge(o.status)}</td><td>${fmtInr(o.total_amount)}</td></tr>`))}
+
+        <div class="progress-card" data-s-nav="targets_earnings" title="Click to open Targets &amp; Incentive Earnings">
+          <div class="panel-head" style="margin-bottom:0;">
+            <div style="display:flex;align-items:center;gap:8px;">
+              <span class="tele-icon teal" style="width:26px;height:26px;font-size:13px;">&#9678;</span>
+              <div>
+                <h2 class="panel-title">Monthly Sales Target Progress (INR)</h2>
+                <p class="panel-sub">Period: ${esc(monthKey)} ${tgtRow ? "" : "• Target not assigned by Distributor yet"}</p>
+              </div>
+            </div>
+            <span class="badge badge-success">${targetPct.toFixed(0)}% Achieved &nearr;</span>
+          </div>
+          <div class="progress-track"><div class="progress-fill" style="width:${targetPct.toFixed(1)}%;"></div></div>
+          <div style="display:flex;justify-content:space-between;font-size:12px;color:var(--text-secondary);">
+            <span>Actual: <strong style="color:var(--primary-color);">${fmtInr(achievedAmt)}</strong></span>
+            <span>Target: <strong>${targetAmt > 0 ? fmtCr(targetAmt) : "Not Assigned"}</strong></span>
+          </div>
+        </div>
+
+        <div class="tele-grid">
+          ${teleCardHtml({
+            attr: 'data-s-nav="my_performance"',
+            title: "My Total B2B Sales",
+            value: fmtInr(approvedOrderVal),
+            sub: `Approved Orders: ${approvedOrders.length} / Total: ${orderList.length}`,
+            subTone: "teal",
+            linkText: "Click for sales breakdown",
+            tone: "teal",
+            iconHtml: "&#8377;"
+          })}
+          ${teleCardHtml({
+            attr: 'data-s-nav="collect_payments"',
+            title: "Collections Reconciled",
+            value: fmtInr(colVal),
+            sub: `UPI / NEFT / Cash Verified (Pending: ${fmtInr(pendingColVal)})`,
+            subTone: "teal",
+            linkText: "Click for cashflow details",
+            linkTone: "blue",
+            tone: "teal",
+            iconHtml: "&#128179;"
+          })}
+          ${teleCardHtml({
+            attr: 'data-s-nav="customer_directory"',
+            title: "Assigned B2B Accounts",
+            value: `${custList.length} Accounts`,
+            sub: `Hospital & Chemist Network (${approvedCustCnt} Approved)`,
+            subTone: "teal",
+            linkText: "Click for clinic details",
+            linkTone: "blue",
+            tone: "blue",
+            iconHtml: "&#127973;"
+          })}
+          ${teleCardHtml({
+            attr: 'data-s-nav="targets_earnings"',
+            title: "MR Earnings (Est.)",
+            value: fmtInr(estEarnings),
+            sub: incentivePct > 0 ? `${incentivePct}% Commission Tier` : "0% Commission Tier (Target Unset)",
+            subTone: "amber",
+            linkText: "Click for earnings details",
+            linkTone: "amber",
+            tone: "amber",
+            iconHtml: "&#127942;"
+          })}
+        </div>
+
+        <div class="split-grid">
+          <div class="card" style="margin-bottom:0;">
+            <div class="panel-head">
+              <div><h2 class="panel-title">My Order Volume Trend</h2><p class="panel-sub">Submitted vs Distributor-Approved B2B Sales</p></div>
+              <button type="button" class="btn btn-outline btn-sm" data-s-nav="my_performance">Performance &rarr;</button>
+            </div>
+            ${renderBarTrendSvg(trendPts, "No Order History Yet", "Place your first field B2B order to visualize sales trends.")}
+          </div>
+
+          <div class="card" style="margin-bottom:0;cursor:pointer;" data-s-nav="dcr" title="Click to log or view Daily Call Reports">
+            <div class="panel-head">
+              <div><h2 class="panel-title">DCR Field Activity Mix</h2><p class="panel-sub">${(dcrs || []).length} total logged visits</p></div>
+              <span class="badge badge-info">Log Visit &rarr;</span>
+            </div>
+            ${
+              (dcrs || []).length === 0
+                ? `<div class="chart-empty"><strong>No DCR Visits Logged</strong><span style="font-size:12px;">Click here to record customer visits &amp; detailing outcomes.</span></div>`
+                : `<div class="hbar-list">${Object.entries(dcrCounts).map(([k, cnt]) => `
+                    <div class="hbar-row">
+                      <div class="hbar-meta"><strong>${esc(k)}</strong><span>${cnt} visits</span></div>
+                      <div class="hbar-track"><div class="hbar-fill" style="width:${Math.max(5, Math.round((cnt / dcrMax) * 100))}%"></div></div>
+                    </div>`).join("")}</div>`
+            }
+          </div>
+        </div>
+
+        <div class="card" style="margin-bottom:0;">
+          <div class="panel-head">
+            <div><h2 class="panel-title">Recent B2B Hospital &amp; Chemist Orders</h2><p class="panel-sub">Live Approval, Dispatch &amp; GST Invoice Status</p></div>
+            <button type="button" class="btn btn-outline btn-sm" data-s-nav="my_orders">View All Logs &rarr;</button>
+          </div>
+          ${renderTable(
+            ["Order ID", "Chemist / Hospital Account", "Order Date", "Total Value (₹)", "Distributor Approval", "Delivery Status", "Invoice"],
+            orderList.slice(0, 10).map((o) => `<tr><td><strong>${esc(o.order_number)}</strong></td><td>${esc(o.b2b_customers?.business_name || "-")}</td><td>${new Date(o.created_at).toLocaleDateString("en-IN")}</td><td>${fmtInr(o.total_amount)}</td><td>${mapApproval(o.status)}</td><td>${mapDelivery(o.status)}</td><td>${o.invoice_number ? `<button class="btn btn-outline btn-sm" data-sp-inv="${o.id}">Invoice PDF</button>` : '<span style="color:var(--text-secondary);">Pending</span>'}</td></tr>`),
+            'No recent B2B orders found. Click "+ Place B2B Order" to enter an order.'
+          )}
+        </div>
       `;
+
+      main.querySelectorAll("[data-s-nav]").forEach((el) => {
+        el.onclick = () => setModule(el.getAttribute("data-s-nav"));
+      });
+      main.querySelectorAll("[data-sp-inv]").forEach((b) => {
+        b.onclick = () => {
+          const o = orderList.find((x) => x.id === b.getAttribute("data-sp-inv"));
+          if (o) downloadTemplateDocPdf("sales_invoice", o.invoice_number, "B2B Tax Invoice", [["Invoice #", o.invoice_number], ["Order #", o.order_number], ["Customer", o.b2b_customers?.business_name], ["Subtotal", fmtInr(o.subtotal)], ["GST", fmtInr(o.gst_amount)], ["Grand Total", fmtInr(o.total_amount)]]);
+        };
+      });
       return;
     }
 
